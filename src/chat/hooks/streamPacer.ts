@@ -77,14 +77,21 @@ function fenceStart(line: string): string | null {
  *   - true        该字素直接放行（调用方 append 到 revealed）
  *   - string      闭合事件：阻塞区（含闭合行）整体回吐，调用方按序 append——
  *                 顺序由 gate 内部保证，不会与后续放行内容交错
- *   - false       阻塞（围栏内行内容：gate 内部 held 缓冲持有）
+ *   - false       阻塞（围栏内内容：gate 内部缓冲持有）
  * O(1)/字素，行缓冲与揭示流严格同步（字素必被消费一次且仅一次）。
+ *
+ * 保真约束（P35 R3，2026-09-14 事故）：缓冲只为「延迟揭示」，不改一个字节——
+ *   - 围栏内普通行的换行必须随行进阻塞区：丢了会让代码行粘连成一行，
+ *     并把闭合围栏顶离行首；下游 marked 只认行首围栏 → 闭合失配 → 代码块
+ *     吞掉围栏之后的全部内容（正文/标题/列表全渲染进一个 pre）
+ *   - 闭合行字符只进 line 缓冲、行末统一回吐：若行内也写 held，同一行会被
+ *     计入两次（3 个反引号变 6 连）
  */
 function createFenceGate() {
   let open = false;
   let fenceChar = "";
   let line = ""; // 当前未完结行（open 状态下也持续累积——闭合行判定需要）
-  let held = ""; // 围栏内被阻塞的字素
+  let held = ""; // 围栏内已完结行（含换行，原样保留）
 
   return {
     step(ch: string): boolean | string {
@@ -107,21 +114,26 @@ function createFenceGate() {
           line = "";
           return true;
         }
+        if (open) {
+          // 围栏内普通行：整行（含换行）原样转入阻塞区
+          held += line;
+          line = "";
+          return false;
+        }
         line = "";
-        return !open;
+        return true;
       }
-      if (open) {
-        held += ch; // 围栏内行内容：持有不揭示
-        return false;
-      }
+      // 围栏内行内容留在 line 缓冲，行末统一判定（进阻塞区 or 随闭合行回吐）
+      if (open) return false;
       return true;
     },
     /** 是否仍在未闭合围栏内 */
     isOpen: () => open,
-    /** 强制收割 held（仅 flush 用：终态无视阻塞语义） */
+    /** 强制收割阻塞区（仅 flush 用：终态无视阻塞语义；未完结行缓冲一并收割，否则丢字） */
     drainHeld(): string {
-      const out = held;
+      const out = open ? held + line : held;
       held = "";
+      line = "";
       return out;
     },
   };
@@ -180,8 +192,8 @@ export function createStreamPacer(options: StreamPacerOptions = {}, now: () => n
     const take = Math.min(n, available);
     if (take <= 0) return;
     // 逐字素过 fence 门：状态机对预算内字素全部消费（闭合判定在换行时发生，
-    // 中途丢喂会让 line 错位）；返回 false 的字素进 gate.held（不进 revealed），
-    // 闭合时随 drainHeld 整体放行——pending 与 gate 状态严格同步无重复消费。
+    // 中途丢喂会让 line 错位）；返回 false 的字素由 gate 缓冲（不进 revealed），
+    // 闭合时随回吐整体放行——pending 与 gate 状态严格同步无重复消费。
     let consumedChars = 0;
     for (let i = 0; i < take; i++) {
       const unit = pendingUnits[unitCursor + i];
@@ -251,9 +263,11 @@ export function createStreamPacer(options: StreamPacerOptions = {}, now: () => n
       return false;
     },
     flush() {
-      // 揭示全部（含 fence 内与 held 阻塞区——终态必须完整）
+      // 揭示全部（含 fence 内阻塞区与未完结行——终态必须完整）。
+      // 拼接顺序 = 到达顺序：阻塞区字素早已被消费（先到），rest 是其后剩余（后到），
+      // 反过来拼会把后到的内容插到先到的前面。
       const rest = pendingUnits.slice(unitCursor).join("");
-      revealed += rest + gate.drainHeld();
+      revealed += gate.drainHeld() + rest;
       pending = "";
       pendingUnits = [];
       unitCursor = 0;

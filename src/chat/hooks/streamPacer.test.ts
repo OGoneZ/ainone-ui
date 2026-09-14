@@ -96,6 +96,68 @@ describe("streamPacer（P35 R1 平滑揭示）", () => {
     expect(p.revealedText()).toContain("后置说明");
   });
 
+  // —— 回归（2026-09-14）：fence gate 曾把围栏内容「重排版」——
+  // 症状：代码行之间的换行被丢弃（多行粘成一行）、闭合行反引号被计入两次
+  // （3 个变 6 连反引号）并因此离开行首；下游 marked 只认行首围栏，闭合失配后
+  // 代码块吞掉围栏之后的全部内容（标题/列表/正文全渲染进一个 pre）。
+  // 意图：gate 只做「延迟揭示」，不做重排版——围栏内容原样缓冲、原样回吐，
+  // 任一时刻 revealed 都必须是全文的**前缀**（overlayRevealedText 映射的硬前提）。
+  const FENCED = [
+    "改动**不大**。",
+    "",
+    "```",
+    "原来：  0 → 8 一次性出现",
+    "现在：  1@5.6s → 8@10.9s",
+    "```",
+    "",
+    "首张卡片提前约 **5 秒**。",
+    "",
+    "## 顺带说明两点",
+    "",
+  ].join("\n");
+
+  it("围栏闭合后逐字保真：代码行不粘连、闭合围栏不被复制成 6 连反引号", () => {
+    const clock = manualClock();
+    const p = createStreamPacer({}, clock.now);
+    p.onChunk(FENCED);
+    drive(p, clock, 200);
+    p.flush();
+    const shown = p.revealedText();
+    expect(shown).toBe(FENCED);
+    expect(shown).not.toContain("``````");
+    // 闭合围栏留在行首是渲染正确性的直接条件（粘在行中即吞后续内容的成因）
+    expect(shown).toContain("8@10.9s\n```\n");
+  });
+
+  it("揭示全程 revealed 是全文前缀：overlayRevealedText 的映射前提不可破", () => {
+    const clock = manualClock();
+    const p = createStreamPacer({}, clock.now);
+    p.onChunk(FENCED);
+    let checked = 0;
+    for (let i = 0; i < 200 && p.pendingCount() > 0; i++) {
+      clock.advance(1000 / 30);
+      p.tick(clock.now());
+      expect(FENCED.startsWith(p.revealedText())).toBe(true);
+      checked += 1;
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
+
+  it("任意截断点 + flush：已到达文本一字不差（换行/行缓冲/拼接时序均不丢）", () => {
+    // 少帧驱动 = 制造「围栏内已缓冲 + 仍有未揭示」的中途态（flush 拼接顺序的敏感区）；
+    // 多帧驱动 = 覆盖揭示已完成、只剩 gate 阻塞区的终态。
+    for (const frames of [4, 200]) {
+      for (let cut = 1; cut <= FENCED.length; cut++) {
+        const clock = manualClock();
+        const p = createStreamPacer({}, clock.now);
+        p.onChunk(FENCED.slice(0, cut));
+        drive(p, clock, frames);
+        p.flush();
+        expect(p.revealedText(), `frames=${frames} 截断点=${cut}`).toBe(FENCED.slice(0, cut));
+      }
+    }
+  });
+
   it("flush 覆盖未闭合 fence：终态全文完整（包括围栏内）", () => {
     const clock = manualClock();
     const p = createStreamPacer({}, clock.now);
