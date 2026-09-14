@@ -49,6 +49,15 @@ export function composeAskAnswers(
 /** 桥接器给「Other」自由填写字段打的 _meta 标记键（elicitation.js CUSTOM_ANSWER_META_KEY） */
 const CUSTOM_ANSWER_META_KEY = "_askUserQuestionCustomAnswer";
 
+/**
+ * P47：codex / omp 的自由填写字段约定——**key 后缀** `__other`（无 _meta 标记）。
+ *   - codex-acp `userInputOtherFieldId()`（dist/index.js:25941）拼 `${questionId}__other`
+ *   - @oh-my-pi/pi-coding-agent 的 askDialog 拼 `${c}__other`
+ * 只认 _meta 会把这两个 harness 的 Other 字段当独立问题渲染（假题），
+ * 且所属题判不出 customKey → 用户压根没有自由输入框。
+ */
+const OTHER_FIELD_SUFFIX = "__other";
+
 export interface SchemaField {
   /** schema 原始属性键（question_<n> / question_<n>_custom / 通用 harness 的任意键） */
   key: string;
@@ -81,12 +90,26 @@ function toTitles(arr: unknown[]): string[] {
 }
 
 export function parseSchemaFields(properties: SchemaProperties): SchemaField[] {
+  const keys = new Set(Object.keys(properties));
   return Object.entries(properties).map(([key, raw]) => {
     const meta = raw._meta as Record<string, unknown> | null | undefined;
     const custom = meta?.[CUSTOM_ANSWER_META_KEY] as
       | { questionId?: string; isCustomAnswer?: boolean }
       | null
       | undefined;
+    const codex = meta?.codex as { questionId?: string; isOtherAnswer?: boolean } | null | undefined;
+    // __other 后缀：仅当同级的 base 键确实存在才认（防把普通字段误判成自由填写）
+    const suffixBase = key.endsWith(OTHER_FIELD_SUFFIX)
+      ? key.slice(0, -OTHER_FIELD_SUFFIX.length)
+      : null;
+    const bySuffix = suffixBase !== null && keys.has(suffixBase);
+    const isCustomAnswer =
+      custom?.isCustomAnswer === true ||
+      typeof custom?.questionId === "string" ||
+      codex?.isOtherAnswer === true ||
+      bySuffix;
+    const customFor =
+      custom?.questionId ?? codex?.questionId ?? (bySuffix ? (suffixBase as string) : undefined);
     const oneOf = Array.isArray(raw.oneOf) ? toTitles(raw.oneOf) : undefined;
     const items = raw.items as Record<string, unknown> | undefined;
     const anyOf = items && Array.isArray(items.anyOf) ? toTitles(items.anyOf) : undefined;
@@ -102,8 +125,8 @@ export function parseSchemaFields(properties: SchemaProperties): SchemaField[] {
       ...(oneOf ? { oneOf } : {}),
       ...(anyOf ? { anyOf } : {}),
       ...(rawEnum ? { enumValues: rawEnum } : {}),
-      isCustomAnswer: custom?.isCustomAnswer === true || typeof custom?.questionId === "string",
-      ...(custom?.questionId ? { customFor: custom.questionId } : {}),
+      isCustomAnswer,
+      ...(customFor ? { customFor } : {}),
     };
   });
 }
@@ -150,8 +173,34 @@ export function fieldsToQuestions(fields: SchemaField[]): AskCardQuestion[] {
   return out;
 }
 
-/** AskCard 的「其他」前缀（与 AskCard.tsx OTHER + "：" 一致，全角冒号） */
-const OTHER_PREFIX = "其他：";
+/** AskCard 的「其他」前缀（全角冒号）。渲染侧与回传侧共用此常量，避免两处字面量漂移 */
+export const OTHER_PREFIX = "其他：";
+
+/**
+ * 该题是否可自由填写文本（P47）。
+ * 判据与 answersToContent 的送达路径一一对应——**不可填的题就不该渲染输入框**，
+ * 否则用户打出的字无从送达（harness 只读它声明的键）。
+ *   - 桥给了自由填写字段（claude 的 _askUserQuestionCustomAnswer）→ 可填，走该字段
+ *   - 裸自由文本题（无枚举可选）→ 可填，原键即可承载文本
+ *   - 有枚举但无自由填写字段（通用 MCP form）→ 不可填：写进枚举键是非法值
+ */
+export function canFreeText(q: AskCardQuestion): boolean {
+  return q.customKey !== undefined || q.options.length === 0;
+}
+
+/** 作答进度（折叠态摘要用）：几题已答 / 共几题 */
+export function askProgress(
+  questions: AskCardQuestion[],
+  answers: Record<string, AskAnswer | undefined>,
+): { answered: number; total: number } {
+  let answered = 0;
+  for (const q of questions) {
+    const a = answers[q.question];
+    if (a === undefined) continue;
+    if (Array.isArray(a) ? a.length > 0 : a.trim().length > 0) answered += 1;
+  }
+  return { answered, total: questions.length };
+}
 
 /**
  * 把 AskCard 的作答（以题目标题为键）转回 harness 的 content（以 schema 原始键为键）。
@@ -159,6 +208,11 @@ const OTHER_PREFIX = "其他：";
  * - customKey 存在但选的是枚举选项（或选了其他没写字）→ 只写枚举键 / 两键都不写
  * - 多选：「其他：x」条目拆到 custom 键（桥按字符串读），其余枚举选择走数组键
  * - 文本按 schema 类型转原生值（number/integer→数字，boolean→布尔，H11）
+ *
+ * P47 保真约束（2026-09-15 实测缺陷）：自由文本**只能**经 harness 声明的自由填写字段
+ * 回传。harness 没给该字段时（通用 MCP form 的枚举题），「其他：xxx」绝不能写进枚举键
+ * ——对声明了 enum 的 schema 是非法值。此时丢弃（UI 侧同样不给该题渲染输入框，
+ * 用户不会打出无从送达的文字）；裸自由题（无枚举）本就以原键承载文本，剥前缀后写入。
  */
 export function answersToContent(
   questions: AskCardQuestion[],
@@ -175,28 +229,33 @@ export function answersToContent(
     if (type === "boolean") return val === "true" || val === "是";
     return val;
   };
+  /** 该题是否本就无枚举可选（schema 的裸自由文本字段）——原键即可承载任意文本 */
+  const bareText = (qd: AskCardQuestion): boolean => qd.options.length === 0;
   for (const [q, a] of Object.entries(answers)) {
     const qd = byQuestion.get(q);
     if (!qd || a === undefined) continue; // 不认识的题/未作答不回传（防键污染）
     const type = propTypes[q] ?? "string";
     if (Array.isArray(a)) {
-      const picks = qd.customKey
-        ? a.filter((v) => !(typeof v === "string" && v.startsWith(OTHER_PREFIX)))
-        : a;
-      const custom = qd.customKey
-        ? a
-            .filter((v) => typeof v === "string" && v.startsWith(OTHER_PREFIX))
-            .map((v) => (v as string).slice(OTHER_PREFIX.length).trim())
-            .filter(Boolean)
-        : [];
-      if (qd.customKey && custom.length > 0) content[qd.customKey] = custom.join("，");
+      // 自由文本条目一律先拆出（不以 customKey 是否存在为前提）：
+      // 否则无 custom 字段时它们会混进枚举数组
+      const custom = a
+        .filter((v) => typeof v === "string" && v.startsWith(OTHER_PREFIX))
+        .map((v) => (v as string).slice(OTHER_PREFIX.length).trim())
+        .filter(Boolean);
+      const picks = a.filter((v) => !(typeof v === "string" && v.startsWith(OTHER_PREFIX)));
+      if (custom.length > 0) {
+        if (qd.customKey) content[qd.customKey] = custom.join("，");
+        else if (bareText(qd)) content[qd.key] = custom;
+      }
       if (picks.length > 0) content[qd.key] = picks;
       continue;
     }
-    const customPicked = qd.customKey !== undefined && a.startsWith(OTHER_PREFIX);
+    const customPicked = a.startsWith(OTHER_PREFIX);
     const customText = customPicked ? a.slice(OTHER_PREFIX.length).trim() : "";
-    if (qd.customKey && customText !== "") {
-      content[qd.customKey] = coerce(customText, type);
+    if (customText !== "") {
+      if (qd.customKey) content[qd.customKey] = coerce(customText, type);
+      else if (bareText(qd)) content[qd.key] = coerce(customText, type);
+      // 有枚举却无自定义字段 → 不写：写进去就是非法枚举值
     } else if (!customPicked) {
       content[qd.key] = coerce(a, type);
     }

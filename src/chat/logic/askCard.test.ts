@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   answersToContent,
   askComplete,
+  canFreeText,
   composeAskAnswers,
   fieldsToQuestions,
   parseSchemaFields,
@@ -181,5 +182,124 @@ describe("askCard · P30 elicitation 键契约（防回归）", () => {
     // 未知题（答案键对不上任何题）防键污染
     const content = answersToContent(qs2, { 颜色: "红", 不存在的题: "x" }, { 颜色: "string" });
     expect(content).toEqual({ color: "红" });
+  });
+});
+
+// —— P47 回归：自由文本只经「harness 给的自由填写字段」回传 ——
+//
+// 背景（2026-09-15 实测缺陷，勿删）：`AskCard` 的自由输入一律编码为「其他：<文本>」，
+// 而旧 answersToContent 仅在 customKey 存在时剥前缀；harness 未给自由填写字段时
+// （通用 MCP form 的枚举题）整串「其他：xxx」会被当**枚举值**写进枚举键——
+// 对声明了 enum 的 schema 是非法值。裸自由文本题同理：前缀会污染答案本体。
+
+describe("askCard · P47 自由文本回传（防回归）", () => {
+  it("枚举题无 customKey：自由文本不写枚举键——旧实现把「其他：xxx」整串当枚举值送出", () => {
+    const props: SchemaProperties = {
+      color: { type: "string", title: "颜色", enum: ["红", "绿"] },
+    };
+    const qs2 = fieldsToQuestions(parseSchemaFields(props));
+    expect(qs2[0].customKey).toBeUndefined(); // 前置：harness 没给自由填写字段
+    const content = answersToContent(qs2, { 颜色: "其他：紫色" }, { 颜色: "string" });
+    // 文字无从表达 → 不写（旧实现得到 { color: "其他：紫色" }）
+    expect(content).toEqual({});
+    expect(JSON.stringify(content)).not.toContain("其他：");
+  });
+
+  it("裸自由文本题：剥掉「其他：」前缀后写入原键（前缀不污染答案本体）", () => {
+    const props: SchemaProperties = {
+      note: { type: "string", title: "备注" },
+    };
+    const qs2 = fieldsToQuestions(parseSchemaFields(props));
+    expect(qs2[0].options).toEqual([]); // 前置：无枚举可选
+    const content = answersToContent(qs2, { 备注: "其他：用 OAuth 吧" }, { 备注: "string" });
+    expect(content).toEqual({ note: "用 OAuth 吧" });
+  });
+
+  it("裸自由文本题（多选型）：同样剥前缀，且不带进枚举键", () => {
+    const props: SchemaProperties = {
+      notes: { type: "array", title: "备注" },
+    };
+    const qs2 = fieldsToQuestions(parseSchemaFields(props));
+    const content = answersToContent(qs2, { 备注: ["其他：甲", "其他：乙"] }, { 备注: "array" });
+    expect(content).toEqual({ notes: ["甲", "乙"] });
+  });
+
+  it("枚举多选题无 customKey：自由文本条目不混进枚举数组", () => {
+    const props: SchemaProperties = {
+      tags: { type: "array", title: "标签", items: { enum: ["a", "b"] } },
+    };
+    const qs2 = fieldsToQuestions(parseSchemaFields(props));
+    const content = answersToContent(qs2, { 标签: ["a", "其他：c"] }, { 标签: "array" });
+    expect(content).toEqual({ tags: ["a"] });
+  });
+});
+
+// —— P47 回归：codex / omp 的自由填写字段用 key 后缀 __other（无 _meta 标记）——
+//
+// 背景（2026-09-15 实测两桥源码）：claude 用 _meta._askUserQuestionCustomAnswer 标记，
+// 而 codex-acp（index.js:25941 userInputOtherFieldId / 26260 isOtherAnswer）与
+// @oh-my-pi/pi-coding-agent（cli.js 的 askDialog：`${c}__other`）改用 **key 后缀 __other**。
+// 旧 parseSchemaFields 只认 _meta → 这两个 harness 的自由填写字段被当成独立问题渲染
+// （多出一道假题），且所属题判不出 customKey → 用户根本没有自由输入框。
+
+describe("askCard · P47 codex/omp 的 __other 后缀识别（防回归）", () => {
+  const codexProps: SchemaProperties = {
+    q1: {
+      type: "string",
+      title: "认证方式",
+      description: "你希望用哪种认证方式？",
+      oneOf: [
+        { const: "OAuth", title: "OAuth" },
+        { const: "API Key", title: "API Key" },
+      ],
+    },
+    q1__other: {
+      type: "string",
+      title: "Other",
+      description: "Type your own answer instead of choosing an option above.",
+    },
+  };
+
+  it("parseSchemaFields：__other 后缀被认作自由填写字段，归属 base 键", () => {
+    const fields = parseSchemaFields(codexProps);
+    expect(fields[0].isCustomAnswer).toBe(false);
+    expect(fields[1].isCustomAnswer).toBe(true);
+    expect(fields[1].customFor).toBe("q1");
+  });
+
+  it("__other 后缀无对应 base 键时不误判（防把普通字段当自由填写）", () => {
+    const fields = parseSchemaFields({
+      orphan__other: { type: "string", title: "看着像后缀但没有基键" },
+    });
+    expect(fields[0].isCustomAnswer).toBe(false);
+  });
+
+  it("fieldsToQuestions：__other 并入所属题——1 题渲染 1 组（旧实现 2 组的根因）", () => {
+    const qs2 = fieldsToQuestions(parseSchemaFields(codexProps));
+    expect(qs2).toHaveLength(1);
+    expect(qs2[0].question).toBe("认证方式");
+    expect(qs2[0].key).toBe("q1");
+    expect(qs2[0].customKey).toBe("q1__other");
+    // 归属正确 → 该题可自由填写（AskCard 的 canFreeText 判据）
+    expect(canFreeText(qs2[0])).toBe(true);
+  });
+
+  it("answersToContent：自由文本走 __other 键回传（codex/omp 按该键回读）", () => {
+    const qs2 = fieldsToQuestions(parseSchemaFields(codexProps));
+    const content = answersToContent(qs2, { 认证方式: "其他：用 SSO" }, { 认证方式: "string" });
+    expect(content).toEqual({ q1__other: "用 SSO" });
+  });
+
+  it("codex 的 _meta.codex.isOtherAnswer 标记同样被识别", () => {
+    const fields = parseSchemaFields({
+      q1: { type: "string", title: "问题", oneOf: [{ const: "A", title: "A" }] },
+      q1__other: {
+        type: "string",
+        title: "Other",
+        _meta: { codex: { questionId: "q1", isOtherAnswer: true } },
+      },
+    });
+    expect(fields[1].isCustomAnswer).toBe(true);
+    expect(fields[1].customFor).toBe("q1");
   });
 });

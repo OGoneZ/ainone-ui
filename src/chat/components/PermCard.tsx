@@ -5,8 +5,14 @@
 // 按钮按 harness 给的 options 全量渲染（optionId 直传，不再客户端猜 allow/reject
 // 前缀——L12 的 kind 匹配随全屏 Dialog 一并废弃）。kind 用于视觉分级：
 // allow_* 主按钮实底、reject_* 描边、其余中性。
+//
+// P47：接入折叠（CollapseHeader）。卡在消息流里会随内容增长占位，折起后可回看
+// 上下文。**不给输入框**——ACP v1 的 SelectedPermissionOutcome 只承载 optionId，
+// 自由文本无从经该通道送达（用户已确认此处不做）。
 
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { CollapseHeader } from "./CollapseHeader";
 import { logger } from "@/lib/logger";
 
 /** 权限选项（ACP PermissionOption 投影，store 里落这份，不存 SDK 对象） */
@@ -25,6 +31,8 @@ interface Props {
 }
 
 export function PermCard({ title, options, onDecide }: Props) {
+  const [open, setOpen] = useState(true);
+
   function decide(optionId: string, name: string) {
     logger.info("chat", "perm-decide", { optionId, name });
     onDecide(optionId);
@@ -32,25 +40,35 @@ export function PermCard({ title, options, onDecide }: Props) {
 
   return (
     <div className="perm-card" data-testid="perm-card">
-      <div className="perm-card-title">⚠️ 需要批准执行</div>
-      <p className="perm-code">
-        <code>{title}</code>
-      </p>
-      <div className="perm-card-actions">
-        {options.map((o) => {
-          const allow = o.kind?.startsWith("allow") ?? false;
-          const reject = o.kind?.startsWith("reject") ?? false;
-          return (
-            <Button
-              key={o.optionId}
-              variant={allow ? "default" : reject ? "outline" : "secondary"}
-              onClick={() => decide(o.optionId, o.name)}
-            >
-              {o.name}
-            </Button>
-          );
-        })}
-      </div>
+      <CollapseHeader
+        open={open}
+        onToggle={() => setOpen((v) => !v)}
+        title="⚠️ 需要批准执行"
+        badge={open ? undefined : "待批准"}
+        attention
+        testId="perm"
+      >
+        <p className="perm-code">
+          <code>{title}</code>
+        </p>
+        <div className="perm-card-actions">
+          {options.map((o) => {
+            const allow = o.kind?.startsWith("allow") ?? false;
+            const reject = o.kind?.startsWith("reject") ?? false;
+            return (
+              <Button
+                key={o.optionId}
+                variant={allow ? "default" : reject ? "outline" : "secondary"}
+                onClick={() => decide(o.optionId, o.name)}
+              >
+                {o.name}
+              </Button>
+            );
+          })}
+        </div>
+        {/* 折起后仍要能传达「这是阻塞的、且会过期」（ChatPanel 的 60s 超时兜底） */}
+        <p className="perm-hint">等待批准 · 超时将自动取消</p>
+      </CollapseHeader>
     </div>
   );
 }

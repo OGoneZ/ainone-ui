@@ -51,3 +51,29 @@ describe("PermCard（F-21-4）", () => {
     expect(screen.getByRole("button", { name: "神秘选项" })).toBeInTheDocument();
   });
 });
+
+// —— P47 折叠：权限卡在消息流里占位，折起后可回看上下文；
+// 但折起不能丢掉「这是阻塞的、会过期」——否则用户漏批导致工具调用被 60s 超时取消。
+describe("PermCard · P47 折叠", () => {
+  it("默认展开；折起后按钮消失，但「待批准」+ 脉冲点仍在（不能漏批）", async () => {
+    render(<PermCard title="rm -rf /tmp/x" options={opts} onDecide={vi.fn()} />);
+    const user = userEvent.setup();
+    expect(screen.getByRole("button", { expanded: true })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { expanded: true }));
+    expect(screen.queryByRole("button", { name: "总是允许" })).not.toBeInTheDocument();
+    expect(screen.getByText("待批准")).toBeInTheDocument();
+    expect(document.querySelector(".collapse-pulse")).not.toBeNull();
+  });
+
+  it("折起再展开 → 工具标题与选项恢复，决策照常回传", async () => {
+    const onDecide = vi.fn();
+    render(<PermCard title="rm -rf /tmp/x" options={opts} onDecide={onDecide} />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { expanded: true }));
+    await user.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByText("rm -rf /tmp/x")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "总是允许" }));
+    expect(onDecide).toHaveBeenCalledWith("opt-allow-always");
+  });
+});

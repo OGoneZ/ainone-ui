@@ -17,7 +17,7 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type { AgentCapabilities, SessionConfigOption } from "@agentclientprotocol/sdk";
 import type { ChatMsg, BlockMsg } from "@/acp/message-log";
-import type { AskQuestion } from "../chat/logic/askCard";
+import type { AskCardQuestion } from "../chat/logic/askCard";
 
 /** P29：会话配置选项（ACP SessionConfigOption，category="model" 即模型选择器） */
 export type AcpSessionConfigOption = SessionConfigOption;
@@ -78,9 +78,10 @@ export interface PermState {
   options: { optionId: string; name: string; kind: string | null }[];
 }
 
-/** F-12-2 提问卡状态 */
+/** F-12-2 提问卡状态（questions 用 AskCardQuestion：带 schema 原始键与自由填写键，
+ *  渲染与回传两侧都靠它——旧声明 AskQuestion 会丢掉 key/customKey，AskCard 读不到） */
 export interface AskState {
-  questions: AskQuestion[];
+  questions: AskCardQuestion[];
   mode: string;
 }
 

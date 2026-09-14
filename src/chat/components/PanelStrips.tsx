@@ -1,7 +1,9 @@
 // 聊天面板输入区旁路条带：批注卡 / 附件胶囊 / diff 评论条带 / 编辑横幅。
 // 自 ChatPanel 拆出（P13 C3e）：纯展示，状态与发送编排留在 ChatPanel。
 
+import { useState } from "react";
 import { CloseIcon } from "@/components/ui/icons";
+import { CollapseHeader } from "./CollapseHeader";
 import type { Quote } from "@/chat/logic/quote";
 import type { FileRef } from "@/chat/logic/fileRef";
 import type { DiffComment } from "@/chat/logic/diffComments";
@@ -18,25 +20,37 @@ export function QuotePanel({
   onRemove: (idx: number) => void;
   onSend: () => void;
 }) {
+  // P47：多段批注会撑高 dock 遮住聊天内容 → 可折起。
+  // 「发送批注」刻意留在折叠区之外（照抄 DiffCommentsBar 的 toggle 外置），
+  // 否则折起后就发不出去了。
+  const [open, setOpen] = useState(true);
   if (quotes.length === 0) return null;
   return (
     <div className="quote-panel">
-      {quotes.map((q, i) => (
-        <div key={i} className="quote-card">
-          <span className="quote-index">引用 {i + 1}</span>
-          <div className="quote-text" title={q.text}>{q.text}</div>
-          <input
-            aria-label={`批注疑问 ${i + 1}`}
-            className="quote-input"
-            placeholder="填写疑问或评论…"
-            value={q.question}
-            onChange={(e) => onSetQuestion(i, e.target.value)}
-          />
-          <button type="button" className="quote-remove" aria-label={`移除引用 ${i + 1}`} onClick={() => onRemove(i)}>
-            <CloseIcon style={{ width: 14, height: 14, strokeWidth: 1.75 }} />
-          </button>
-        </div>
-      ))}
+      <CollapseHeader
+        open={open}
+        onToggle={() => setOpen((v) => !v)}
+        title="引用批注"
+        badge={`${quotes.length} 处`}
+        testId="quote"
+      >
+        {quotes.map((q, i) => (
+          <div key={i} className="quote-card">
+            <span className="quote-index">引用 {i + 1}</span>
+            <div className="quote-text" title={q.text}>{q.text}</div>
+            <input
+              aria-label={`批注疑问 ${i + 1}`}
+              className="quote-input"
+              placeholder="填写疑问或评论…"
+              value={q.question}
+              onChange={(e) => onSetQuestion(i, e.target.value)}
+            />
+            <button type="button" className="quote-remove" aria-label={`移除引用 ${i + 1}`} onClick={() => onRemove(i)}>
+              <CloseIcon style={{ width: 14, height: 14, strokeWidth: 1.75 }} />
+            </button>
+          </div>
+        ))}
+      </CollapseHeader>
       <div className="quote-actions">
         <span className="quote-hint">已选 {quotes.length} 处</span>
         <button type="button" className="quote-send" onClick={onSend}>发送批注</button>

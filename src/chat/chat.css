@@ -586,6 +586,71 @@
   gap: 8px;
 }
 
+/* P47：折起后「等待批准 · 超时将自动取消」仍在（权限有 60s 超时兜底） */
+.perm-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* ======================= P47 折叠原语（提问卡 / 权限卡 / 批注卡共用） =======================
+ * 与 P9 计划栏（.plan-head/.plan-list）同构：整头是一颗按钮，chevron 旋转 90deg。
+ * 存在的理由是「弹出面板默认不可收起」——面板挂在 .composer-dock（absolute 浮岛，
+ * max-height:72%）里，展开时遮住 Agent 刚输出的内容，折起即可回看。
+ * 折叠 ≠ 放弃：.collapse-pulse 标记「仍有待处理项」，避免用户折起后漏答。 */
+.collapse-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 2px;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  color: var(--text-primary);
+  font-size: 13px;
+  text-align: left;
+}
+
+.collapse-title {
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.collapse-badge {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* 待处理脉冲点：折叠态下唯一「还有事没做完」的视觉信号 */
+.collapse-pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--warning);
+  animation: queue-pulse 1.6s ease-in-out infinite;
+}
+
+.collapse-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collapse-pulse {
+    animation: none;
+    opacity: 1;
+  }
+}
+
 /* ======================= F-12-2 提问卡（灵动悬浮卡） ======================= */
 .ask-card {
   margin: 8px 0;
@@ -598,6 +663,25 @@
   flex-direction: column;
   gap: 10px;
   max-width: 480px;
+}
+
+/* P47：折叠头吸顶——卡变高时 .composer-dock 的 overflow-y:auto 会把它裁出去，
+ * 折叠按钮就此失踪。吸顶保证「随时能折起来去看被挡住的 Agent 输出」。 */
+.ask-card .collapse-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-2);
+}
+
+/* P47：题目区限高——6 题的卡原本能吃到 dock 的 72% 上限，把聊天内容挡死。
+ * 提交按钮留在滚动区之外，永远可达。 */
+.ask-questions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(38vh, 360px);
+  overflow-y: auto;
 }
 
 .ask-question {
@@ -639,9 +723,11 @@
   gap: 2px;
 }
 
+/* P47：自由填写行常显——旧实现嵌在「其他」radio 内、点中才出现（缩进 22px）。
+ * 现在是选项区之下的独立一行，占满宽度即可。 */
 .ask-other-input {
-  margin-left: 22px;
-  padding: 4px 8px;
+  width: 100%;
+  padding: 6px 8px;
   font-size: 13px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--bg-3);
