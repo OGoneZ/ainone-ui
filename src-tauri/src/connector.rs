@@ -472,6 +472,8 @@ pub async fn install_bridge(
 
 /// 进度有界队列容量。够吸收输出突发，又不至于让读侧等前端。
 const PROGRESS_QUEUE: usize = 64;
+/// 失败时写入日志的尾部行数（诊断用；不进 UI）。
+const TAIL_LOG_LINES: usize = 40;
 /// 多久没有任何输出判为停滞并终止。
 ///
 /// **15 分钟**（与改动前的总超时同量级）。取这个值的理由：
@@ -489,6 +491,20 @@ const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 /// 真正参与判死的是停滞看门狗。之所以不能完全去掉：当前没有取消按钮，
 /// 若无界则异常情况下用户只能关掉整个应用。
 const HARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(7200);
+
+/// 把保留的输出尾部写进日志（安装失败时调用）。前端可能已关窗或不再消费，
+/// 故这份副本独立于进度通道——保证失败现场总能落到 `ainone-ui.log`。
+fn dump_tail(label: &str, tail: &std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>) {
+    let Ok(q) = tail.lock() else { return };
+    if q.is_empty() {
+        log::warn!("[install] {label} 失败，但子进程无任何输出（连 stderr 都空）");
+        return;
+    }
+    log::warn!("[install] {label} 失败，尾部 {} 行输出：", q.len());
+    for line in q.iter() {
+        log::warn!("[install]   {line}");
+    }
+}
 
 /// 纯函数：距上次输出已静默多久、是否超过停滞阈值。
 fn is_stalled(last_activity_ms: u64, now_ms: u64, stall_ms: u64) -> bool {
@@ -572,6 +588,14 @@ where
         tx
     });
 
+    // 尾部留痕：失败时把最近若干行写进日志。**必要性来自真机事故**——
+    // 那次桥装失败后日志里只有「开始安装」，没有任何子进程输出，无法判断
+    // 倒在了哪一步（解析？下载？链接？），排查只能靠手动复现。
+    // 独立于进度通道之外保留，因此不受「前端未消费/关窗」影响。
+    let tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let tail_ref = tail.clone();
+
     let start = Instant::now();
     let last = Arc::new(AtomicU64::new(0));
     let last_ref = &last;
@@ -586,6 +610,12 @@ where
         let t = sanitize_progress_line(seg);
         if t.is_empty() {
             return;
+        }
+        if let Ok(mut q) = tail_ref.lock() {
+            if q.len() >= TAIL_LOG_LINES {
+                q.pop_front();
+            }
+            q.push_back(t.clone());
         }
         if let Some(tx) = tx_ref {
             let _ = tx.try_send(t);
@@ -628,12 +658,14 @@ where
             if status.success() {
                 Ok(())
             } else {
+                dump_tail(label, &tail);
                 Err(format!("退出状态 {status}"))
             }
         }
         reason = watchdog => {
             // 卡住了：连子孙一起终止（bun/npm 会派生），读取侧随即因 EOF 收尾
             log::warn!("[install] {label} 被看门狗终止：{}", reason.message());
+            dump_tail(label, &tail);
             crate::env_path::kill_by_pid(pid);
             Err(reason.message())
         }

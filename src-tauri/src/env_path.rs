@@ -313,11 +313,19 @@ fn is_executable(p: &Path) -> bool {
 
 /// 纯函数：由 PATHEXT 文本算出候选后缀顺序（便于跨平台单测）。
 ///
-/// Windows：**后缀在前、无扩展名垫底**，理由是真机踩到的诱饵——
-/// `C:\Windows\system32\npm` 是个无扩展名的 0 字节文件、排在 PATH 第 8 位，而真正的
-/// `C:\nvm4w\nodejs\npm.cmd` 在第 34 位。若原名优先，诱饵会先被选中，表现为
-/// 「找到了 npm，但用它装什么都失败」。按 Windows 约定可执行几乎总带后缀，
-/// 故后缀优先是更安全的默认；无扩展名的 PE（罕见）仍作为最后兜底可被找到。
+/// **原名优先，再按 PATHEXT 补后缀**——即 Windows 命令解析的惯例顺序。
+///
+/// 曾经为躲开一个诱饵把这顺序倒过来（后缀优先），结果在另一台机器上踩了新坑：
+/// `claude` 在 npm 安装下同时存在两个垫片——
+///   - `claude`（无扩展名，433B，bun 能执行 → 输出 `2.0.76 (Claude Code)`）
+///   - `claude.cmd`（347B，**bun/node 都拒绝 spawn，报 EINVAL**）
+/// 后缀优先会选中后者，桥拿到它去 spawn 必失败，表现为 `session/new` 返回
+/// `RequestError: Internal error`（握手能过、一开会话就挂）。
+/// `.cmd`/`.bat` 无法直接 spawn 是 CVE-2024-27980 之后 Node/bun 的硬限制
+/// （必须 shell: true），故**不能把 .cmd 排在能执行的垫片之前**。
+///
+/// 那个诱饵（`C:\Windows\system32\npm`，0 字节）已由 `executable_from_meta`
+/// 的「非空」判据挡掉，不需要靠调顺序——两处修复留一个正确的就够了。
 ///
 /// POSIX：只有空串一项（原名），与改动前逐字一致。
 fn suffix_order_from(pathext: &str, windows: bool) -> Vec<String> {
@@ -333,9 +341,10 @@ fn suffix_order_from(pathext: &str, windows: bool) -> Vec<String> {
         // PATHEXT 缺失/异常时的默认集（Windows 的常规值）
         found = vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()];
     }
-    // 后缀在前，无扩展名兜底垫底
-    found.push(String::new());
-    found
+    // 原名在前，再补后缀
+    let mut ordered = vec![String::new()];
+    ordered.extend(found);
+    ordered
 }
 
 /// 当前平台的候选后缀顺序（PATHEXT 语义）。
@@ -650,20 +659,33 @@ mod tests {
     /// 后缀顺序是 R1 的核心：Windows 上后缀在前（躲无扩展名诱饵）、原名垫底；
     /// POSIX 只有原名（与改动前逐字一致）。
     #[test]
-    fn test_suffix_order_windows_puts_extensions_first() {
+    fn test_suffix_order_windows_prefers_bare_name() {
+        // **原名优先**，再按 PATHEXT 补后缀（Windows 命令解析惯例）。
+        // 顺序倒过来会选中 npm 的 `claude.cmd`——它无法被 spawn（EINVAL），
+        // 真机表现为 session/new 报 RequestError: Internal error。
         let order = suffix_order_from(".COM;.EXE;.BAT;.CMD", true);
-        assert_eq!(order, vec![".com", ".exe", ".bat", ".cmd", ""]);
-        // 最后一项必须是无扩展名兜底（罕见 PE）
-        assert!(order.last().unwrap().is_empty());
+        assert_eq!(order, vec!["", ".com", ".exe", ".bat", ".cmd"]);
+        assert!(order.first().unwrap().is_empty(), "首项必须是原名");
 
-        // PATHEXT 缺失/异常 → 退默认集，仍然后缀在前
+        // PATHEXT 缺失/异常 → 退默认集，仍原名在前
         let fallback = suffix_order_from("", true);
-        assert_eq!(fallback, vec![".com", ".exe", ".bat", ".cmd", ""]);
+        assert_eq!(fallback, vec!["", ".com", ".exe", ".bat", ".cmd"]);
         let garbage = suffix_order_from(";;;junk;.", true);
-        assert_eq!(garbage, vec![".com", ".exe", ".bat", ".cmd", ""]);
+        assert_eq!(garbage, vec!["", ".com", ".exe", ".bat", ".cmd"]);
 
         // 大小写归一（真机 PATHEXT 是大写）
         assert!(suffix_order_from(".EXE", true).contains(&".exe".to_string()));
+    }
+
+    /// 回归：可执行的「无扩展名垫片」必须排在 `.cmd` 之前被选中。
+    /// 真机现场——npm 装的 claude 同时有两个垫片，只有前一个能跑。
+    #[test]
+    fn test_bare_shim_wins_over_cmd_shim() {
+        let order = suffix_order_from(".COM;.EXE;.BAT;.CMD", true);
+        let names = candidate_names("claude", &order);
+        assert_eq!(names[0], "claude", "应先试无扩展名垫片（bun 能执行）");
+        let cmd_pos = names.iter().position(|n| n == "claude.cmd").unwrap();
+        assert!(cmd_pos > 0, "`.cmd` 不能排在原名之前（Node/bun 无法 spawn 它）");
     }
 
     #[test]
