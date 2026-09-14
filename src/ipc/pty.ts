@@ -49,10 +49,13 @@ async function defaultShellSpec(): Promise<ShellSpec> {
   try {
     return await invoke<ShellSpec>("terminal_default_shell_with_path");
   } catch {
-    // 非 Tauri 环境（测试）兜底
+    // 非 Tauri 环境（测试）兜底：按当前平台给一个合理的默认。
+    // 真实的平台分叉在 Rust 侧的 `terminal_default_shell_with_path`
+    // （POSIX: $SHELL 否则 /bin/zsh + `-l`；Windows: %COMSPEC% 否则 cmd.exe，无参数）。
+    const isWin = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
     return {
-      program: "/bin/zsh",
-      args: ["-l"],
+      program: isWin ? "cmd.exe" : "/bin/zsh",
+      args: isWin ? [] : ["-l"],
       path: (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.PATH ?? "",
     };
   }

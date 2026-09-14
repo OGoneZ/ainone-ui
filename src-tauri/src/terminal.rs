@@ -25,20 +25,40 @@ use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 
-/// 默认 shell 探测 + 增强 PATH 一并返回：$SHELL 优先（空串视为未设），兜底
-/// /bin/zsh；args 恒为 ["-l"]（login shell——桌面应用不经 login，终端里的
-/// profile/PATH 靠它补齐）。PATH 用 enhanced_path()（增强目录在前、进程 PATH
-/// 在后，env_path.rs 唯一事实源），前端 spawn 时作为 env 注入，与 harness
-/// 子进程同等可达 node/bun/omp 等用户工具。
+/// 纯函数：由「平台 + 该平台的家常环境变量」算出默认 shell。
+///
+/// 抽出来是为了让**两个平台分支都能（在 macOS 上）单测**——直接读
+/// `std::env::var` 的话，Windows 分支只有真机跑得到，回归无人守。
+///
+/// - POSIX：`SHELL` 优先（空串视为未设），兜底 `/bin/zsh`；args 恒为 `["-l"]`
+/// - Windows：`COMSPEC` 优先，兜底 `cmd.exe`；args **恒为空**（cmd 不认 `-l`）
+fn default_shell_from(shell: Option<&str>, comspec: Option<&str>, windows: bool) -> (String, Vec<String>) {
+    let pick = |v: Option<&str>, fallback: &str| {
+        v.filter(|s| !s.is_empty()).unwrap_or(fallback).to_string()
+    };
+    if windows {
+        (pick(comspec, "cmd.exe"), Vec::new())
+    } else {
+        (pick(shell, "/bin/zsh"), vec!["-l".to_string()])
+    }
+}
+
+/// 默认 shell 探测 + 增强 PATH 一并返回。
+///
+/// Windows：`%COMSPEC%`（常规即 `cmd.exe`），兜底 `cmd.exe`；**args 为空**——
+/// cmd 不认 `-l`，传了会直接报错退出。cmd 也没有登录 shell 的 profile 语义，
+/// 用户级 PATH 本就在进程环境里（Windows GUI 进程继承 User+Machine PATH）。
+///
+/// PATH 用 enhanced_path()（增强目录在前、进程 PATH 在后，env_path.rs 唯一事实源），
+/// 前端 spawn 时作为 env 注入，与 harness 子进程同等可达 node/bun/omp 等用户工具。
 #[tauri::command]
 pub fn terminal_default_shell_with_path() -> Result<ShellSpec, String> {
-    let program = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/bin/zsh".to_string());
+    let shell = std::env::var("SHELL").ok();
+    let comspec = std::env::var("COMSPEC").ok();
+    let (program, args) = default_shell_from(shell.as_deref(), comspec.as_deref(), cfg!(windows));
     Ok(ShellSpec {
         program,
-        args: vec!["-l".to_string()],
+        args,
         path: crate::env_path::enhanced_path(),
     })
 }
@@ -215,7 +235,7 @@ pub fn terminal_kill(app: tauri::AppHandle, terminal_id: u64) -> Result<(), Stri
         .process_id()
         .unwrap_or(0);
     if pid > 0 {
-        kill_unix(pid);
+        kill_terminal_tree(pid);
     }
     app.state::<TerminalStore>()
         .0
@@ -264,17 +284,21 @@ pub fn on_exit_cleanup(app: &AppHandle) {
             .process_id()
             .unwrap_or(0);
         if pid > 0 {
-            kill_unix(pid);
+            kill_terminal_tree(pid);
         }
         log::info!("[terminal:{id}] 退出清理 kill pid={pid}");
     }
 }
 
-/// kill 终端子进程。终端 shell 常派生子进程（vim/less），单杀 shell 会留孤儿；
-/// portable-pty unix 实现下子进程经 setsid 有独立进程组，会话首进程 pid == pgid，
-/// 对负 pgid 发 SIGKILL 连组清掉（再对正 pid 兜一发防边界）。
+/// kill 终端子进程。终端 shell 常派生子进程（vim/less），单杀 shell 会留孤儿。
+///
+/// 两平台各有「连子孙一起清」的机制，语义对齐（都是杀整棵树）：
+///   - unix：portable-pty 下子进程经 setsid 有独立进程组，会话首进程 pid == pgid，
+///     对负 pgid 发 SIGKILL 连组清掉（再对正 pid 兜一发防边界）。
+///   - Windows：`taskkill /T` 按进程树终止（`/F` 强制，与 SIGKILL 同档）。
+///     不用 `TerminateProcess`：那只杀一个进程，子孙全留。
 #[cfg(unix)]
-fn kill_unix(pid: u32) {
+fn kill_terminal_tree(pid: u32) {
     let pgid = pid as i32;
     unsafe {
         extern "C" {
@@ -285,9 +309,30 @@ fn kill_unix(pid: u32) {
     }
 }
 
-#[cfg(not(unix))]
-fn kill_unix(_pid: u32) {
-    // 非 unix 不支持（规格 §5：不做 Windows），留空
+/// 纯函数：Windows 杀进程树的 taskkill 参数。
+///
+/// 抽出来单测，是为了锁住两个语义（改错了只有真机关 tab 时才发现）：
+///   - `/T` 连子孙一起清（对应 POSIX 的负 pgid 杀进程组；少了它 vim/less 留孤儿）
+///   - `/F` 强制（对应 SIGKILL 档位；少了它遇到确认提示会挂住）
+fn taskkill_args(pid: u32) -> [String; 4] {
+    ["/PID".into(), pid.to_string(), "/T".into(), "/F".into()]
+}
+
+#[cfg(windows)]
+fn kill_terminal_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(taskkill_args(pid));
+    cmd.creation_flags(crate::NO_WINDOW_FLAG);
+    match cmd.output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => log::warn!(
+            "[terminal] taskkill pid={pid} 退出 {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => log::warn!("[terminal] taskkill pid={pid} 启动失败: {e}"),
+    }
 }
 
 #[cfg(test)]
@@ -301,6 +346,43 @@ mod tests {
         let program = std::env::var("SHELL").unwrap();
         assert_eq!(program, "/bin/bash");
         std::env::remove_var("SHELL");
+    }
+
+    /// 终端默认 shell 的两个平台分支（P46）。此前直接读 env，Windows 分支无法单测。
+    #[test]
+    fn default_shell_platform_branches() {
+        // POSIX：SHELL 优先 + 恒带 `-l`（login shell 补齐 profile/PATH）
+        let (p, a) = default_shell_from(Some("/bin/bash"), None, false);
+        assert_eq!(p, "/bin/bash");
+        assert_eq!(a, vec!["-l".to_string()]);
+        // POSIX 空串视为未设 → 兜底 zsh（改动前的行为）
+        assert_eq!(default_shell_from(Some(""), None, false).0, "/bin/zsh");
+        assert_eq!(default_shell_from(None, None, false).0, "/bin/zsh");
+
+        // Windows：COMSPEC 优先，且 **args 必须为空**——cmd 不认 `-l`，
+        // 传了会直接报错退出（终端打不开的根因）。
+        let (wp, wa) = default_shell_from(None, Some("C:\\Windows\\system32\\cmd.exe"), true);
+        assert_eq!(wp, "C:\\Windows\\system32\\cmd.exe");
+        assert!(wa.is_empty(), "Windows 上不得传 -l；实得 {wa:?}");
+        assert_eq!(default_shell_from(None, None, true).0, "cmd.exe");
+        assert!(default_shell_from(None, Some(""), true).1.is_empty());
+        // 关键回归：即便 SHELL 被设成 cmd.exe（真机 SSH 会话实测如此），
+        // Windows 分支看的也是 COMSPEC，且永不带上 POSIX 参数
+        let (_, mixed) = default_shell_from(Some("c:\\windows\\system32\\cmd.exe"), None, true);
+        assert!(mixed.is_empty(), "SHELL 有值也不得影响 Windows 的参数");
+    }
+
+    /// 关闭终端 tab 的进程树清理：Windows 侧参数语义（对应 POSIX 的负 pgid SIGKILL）。
+    #[test]
+    fn taskkill_args_kill_whole_tree_forcefully() {
+        let a = taskkill_args(4242);
+        assert_eq!(
+            a,
+            ["/PID".to_string(), "4242".to_string(), "/T".to_string(), "/F".to_string()]
+        );
+        // `/T` 少了 → vim/less 一类子孙留孤儿；`/F` 少了 → 遇确认提示挂住
+        assert!(a.contains(&"/T".to_string()), "必须杀进程树");
+        assert!(a.contains(&"/F".to_string()), "必须强制");
     }
 
     #[test]
