@@ -8,6 +8,7 @@ import { useRef, useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Adapter, AdapterState, BridgeInfo, CliInstallInfo, AuthInfo } from "@/ipc/adapters";
 import { installBridge, installCli, refreshAdapterStatus, harnessConfigRead, harnessConfigSave, permissionModeRead, permissionModeSave } from "@/ipc/adapters";
+import { appendInstallTail, nowStamp } from "@/lib/installTail";
 import { runtimeDiagnostics, runtimeSummaryLine } from "@/ipc/runtime";
 import { checkForUpdate, downloadAndInstall, isMacOS, openDownloadPage, openWebsite, openChangelog } from "@/ipc/updater";
 import { probeAdapter } from "@/acp/probe";
@@ -358,10 +359,9 @@ export function SettingsModal({ open, onClose, onSaved, theme, onThemeChange }: 
     const item = items.find((a) => a.id === id);
     if (!item || item.probing || item.installing || item.installingCli) return;
     const tail = (line: string) => {
+      const stamp = nowStamp();
       setItems((prev) =>
-        prev.map((x) =>
-          x.id === id ? { ...x, installTail: ((x.installTail ?? "") + "\n" + line).split("\n").slice(-3).join("\n") } : x,
-        ),
+        prev.map((x) => (x.id === id ? { ...x, installTail: appendInstallTail(x.installTail, line, stamp) } : x)),
       );
     };
     const refresh = async () => {
@@ -409,10 +409,9 @@ export function SettingsModal({ open, onClose, onSaved, theme, onThemeChange }: 
     update(id, { installing: true, installTail: "" });
     try {
       await installBridge(program, (line) => {
+        const stamp = nowStamp();
         setItems((prev) =>
-          prev.map((x) =>
-            x.id === id ? { ...x, installTail: ((x.installTail ?? "") + "\n" + line).split("\n").slice(-3).join("\n") } : x,
-          ),
+          prev.map((x) => (x.id === id ? { ...x, installTail: appendInstallTail(x.installTail, line, stamp) } : x)),
         );
       });
       const item = items.find((a) => a.id === id);
