@@ -79,7 +79,16 @@ pub fn bridge_spec(program: &str) -> Option<&'static BridgeSpec> {
 /// CLI 安装候选的类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliCandidateKind {
-    /// 官方安装脚本：curl -fsSL <url> -o <tmp> && sh <tmp>（两步 argv，不跑 shell 管道）
+    /// 官方安装脚本：下载到临时文件 → 执行该文件（两步 argv，不跑 shell 管道）。
+    ///
+    /// 执行器按平台分叉（见 `run_cli_candidate`）：
+    ///   - POSIX：`sh <tmp>`，URL 指向 `.sh`
+    ///   - Windows：直接执行 `<tmp>`，URL 指向 `.cmd`
+    ///
+    /// 用 `.cmd` 而不是 `.ps1` 是刻意的：它与「下载到临时文件 → 执行」这个既有形状
+    /// 完全同构，**不需要 PowerShell 的任何参数**（`-ExecutionPolicy Bypass`、`-File`
+    /// 必须最后、5.1/7 首参语义差异一概绕开），也回避了一行式 `irm|iex` 无法传参的问题。
+    /// 实测 `CreateProcess` 能用绝对路径执行 `.cmd`，而裸名（无后缀）不行。
     Script { url: &'static str },
     /// 包管理器全局安装（bun 优先 npm 回退，与桥安装同回退序）
     Package { runtime: Runtime, pkg: &'static str },
@@ -120,6 +129,28 @@ pub struct CliSpec {
     pub display: &'static str,
     /// 有序候选链：先脚本后包管理器（脚本无 node/bun 依赖）
     pub candidates: &'static [CliCandidateKind],
+    /// Windows 专用的候选链；`&[]` = 直接用 `candidates`（三平台一致）。
+    ///
+    /// 只在「该工具在 Windows 上确实没有对称安装途径」时才填。当前只有两处：
+    ///   - claude：官方给了 install.sh / install.ps1 / install.cmd 三份**对称**脚本，
+    ///     故这里只换 URL、结构与 POSIX 一致
+    ///   - opencode：`install.ps1` / `install.cmd` 实测均 404，其 POSIX 脚本的
+    ///     Windows 分支本身也是坏的（按无后缀的 `opencode` 做 mv+chmod，
+    ///     而 zip 里只有 `opencode.exe`）。官方文档对原生 Windows 只列
+    ///     choco / scoop / npm / mise / docker，故 Windows 走 npm 包 `opencode-ai`。
+    /// 其余工具（codex/omp/pi）本就走 `Package(bun→npm)`，跨平台一致，留空。
+    pub windows: &'static [CliCandidateKind],
+}
+
+impl CliSpec {
+    /// 当前平台的候选链（Windows 有专用链则用之，否则回落 `candidates`）。
+    pub fn candidates_for(&self, windows: bool) -> &'static [CliCandidateKind] {
+        if windows && !self.windows.is_empty() {
+            self.windows
+        } else {
+            self.candidates
+        }
+    }
 }
 
 pub const CLI_INSTALLERS: &[CliSpec] = &[
@@ -129,6 +160,10 @@ pub const CLI_INSTALLERS: &[CliSpec] = &[
         candidates: &[CliCandidateKind::Script {
             url: "https://claude.ai/install.sh",
         }],
+        // 官方 Native Install 同一张表里的 Windows 对应物（docs: code.claude.com/docs/en/setup）
+        windows: &[CliCandidateKind::Script {
+            url: "https://claude.ai/install.cmd",
+        }],
     },
     CliSpec {
         program: "opencode",
@@ -136,6 +171,11 @@ pub const CLI_INSTALLERS: &[CliSpec] = &[
         candidates: &[CliCandidateKind::Script {
             url: "https://opencode.ai/install",
         }],
+        // 无 Windows 脚本（实测 404）→ 走官方 npm 包（官方文档 Windows 节所列途径之一）
+        windows: &[
+            CliCandidateKind::Package { runtime: Runtime::Bun, pkg: "opencode-ai" },
+            CliCandidateKind::Package { runtime: Runtime::Npm, pkg: "opencode-ai" },
+        ],
     },
     CliSpec {
         program: "codex",
@@ -144,6 +184,7 @@ pub const CLI_INSTALLERS: &[CliSpec] = &[
             CliCandidateKind::Package { runtime: Runtime::Bun, pkg: "@openai/codex" },
             CliCandidateKind::Package { runtime: Runtime::Npm, pkg: "@openai/codex" },
         ],
+        windows: &[],
     },
     CliSpec {
         program: "omp",
@@ -152,6 +193,7 @@ pub const CLI_INSTALLERS: &[CliSpec] = &[
             CliCandidateKind::Package { runtime: Runtime::Bun, pkg: "@oh-my-pi/pi-coding-agent" },
             CliCandidateKind::Package { runtime: Runtime::Npm, pkg: "@oh-my-pi/pi-coding-agent" },
         ],
+        windows: &[],
     },
     CliSpec {
         program: "pi",
@@ -160,6 +202,7 @@ pub const CLI_INSTALLERS: &[CliSpec] = &[
             CliCandidateKind::Package { runtime: Runtime::Bun, pkg: "@mariozechner/pi-coding-agent" },
             CliCandidateKind::Package { runtime: Runtime::Npm, pkg: "@mariozechner/pi-coding-agent" },
         ],
+        windows: &[],
     },
 ];
 
@@ -180,8 +223,10 @@ pub fn candidate_available(candidate: &CliCandidateKind, bun_in: bool, npm_in: b
 }
 
 /// 纯函数：CLI 是否存在可用的安装候选（四态判定中 cli_installable 的判据）。
-pub fn cli_installable(spec: &CliSpec, bun_in: bool, npm_in: bool) -> bool {
-    spec.candidates
+/// Windows 传入时应按 `spec.candidates_for(true)` 判定——否则会出现「四态显示可装、
+/// 点下去却走不到任何候选」的矛盾（如 opencode：POSIX 的 Script 恒可用，Windows 无脚本）。
+pub fn cli_installable(spec: &CliSpec, bun_in: bool, npm_in: bool, windows: bool) -> bool {
+    spec.candidates_for(windows)
         .iter()
         .any(|c| candidate_available(c, bun_in, npm_in))
 }
@@ -388,7 +433,7 @@ pub async fn install_bridge(
             candidate.label,
             dir.display()
         );
-        match run_install(&candidate.program, &candidate.args, &spec_arg, &dir, &on_event).await {
+        match run_install(app, &candidate.program, &candidate.args, &spec_arg, &dir, &on_event).await {
             Ok(()) => {
                 std::fs::write(marker_path(&dir, spec.version), spec.version)
                     .map_err(|e| format!("写入安装标记失败: {e}"))?;
@@ -416,6 +461,7 @@ pub async fn install_bridge(
 
 /// 跑一轮安装器，逐行转发输出；超时 kill。
 async fn run_install(
+    app: &AppHandle,
     runtime: &Path,
     base_args: &[String],
     spec_arg: &str,
@@ -429,11 +475,14 @@ async fn run_install(
     cmd.args(base_args)
         .arg(spec_arg)
         .current_dir(dir)
-        .env("PATH", crate::env_path::enhanced_path())
+        .env("PATH", crate::embedded_runtime::enhanced_path_for_children(app))
         .env("npm_config_progress", "false") // npm 进度条走 \r，关掉换成逐行日志
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // 装桥最长 15 分钟，不抑制会挂着一个控制台窗口全程可见
+    #[cfg(windows)]
+    cmd.creation_flags(crate::NO_WINDOW_FLAG);
     let mut child = cmd.spawn().map_err(|e| format!("启动 {} 失败: {e}", runtime.display()))?;
     let stdout = child.stdout.take().ok_or("无法读取安装输出")?;
     let stderr = child.stderr.take().ok_or("无法读取安装错误输出")?;
@@ -518,7 +567,7 @@ pub async fn install_cli(
     }
     let bun_in = crate::embedded_runtime::resolve_bun(app).is_some();
     let npm_in = crate::embedded_runtime::resolve_npm(app).is_some();
-    if !cli_installable(spec, bun_in, npm_in) {
+    if !cli_installable(spec, bun_in, npm_in, cfg!(windows)) {
         return Err(format!(
             "无法安装 {}：缺少 bun 或 npm（脚本安装候选不存在）。请先安装 bun（curl -fsSL https://bun.sh/install | bash）或 Node.js ≥20。",
             spec.display
@@ -533,8 +582,9 @@ pub async fn install_cli(
     }
 
     let mut last_err = String::new();
-    let n = spec.candidates.len();
-    for (idx, candidate) in spec.candidates.iter().enumerate() {
+    let chain = spec.candidates_for(cfg!(windows));
+    let n = chain.len();
+    for (idx, candidate) in chain.iter().enumerate() {
         if !candidate_available(candidate, bun_in, npm_in) {
             continue;
         }
@@ -573,15 +623,18 @@ async fn run_cli_candidate(
 ) -> Result<(), String> {
     match candidate {
         CliCandidateKind::Script { url } => {
-            let tmp = std::env::temp_dir().join(format!("ainone-cli-install-{}-{}.sh", spec.program, std::process::id()));
+            // 临时文件后缀按平台定：POSIX 交给 sh 执行，Windows 直接执行该文件
+            // （`.cmd` 会被 CreateProcess 当作可执行；实测裸名不行、带后缀的绝对路径可以）
+            let ext = if cfg!(windows) { "cmd" } else { "sh" };
+            let tmp = std::env::temp_dir().join(format!(
+                "ainone-cli-install-{}-{}.{ext}",
+                spec.program,
+                std::process::id()
+            ));
             std::fs::remove_file(&tmp).ok();
             let curl = crate::env_path::find_program("curl")
                 .map(|h| h.path)
                 .ok_or("缺少 curl，无法下载安装脚本")?;
-            let sh = crate::env_path::find_program("sh")
-                .map(|h| h.path)
-                .or_else(|| crate::env_path::find_program("bash").map(|h| h.path))
-                .ok_or("缺少 sh/bash，无法执行安装脚本")?;
             let download = RunSpec {
                 argv: vec![
                     curl.to_string_lossy().into_owned(),
@@ -593,8 +646,20 @@ async fn run_cli_candidate(
             };
             progress_line(on_event, &format!("下载安装脚本 {url}…"));
             run_argv(app, &download, on_event).await.map_err(|e| format!("下载失败: {e}"))?;
-            let mut script_argv = vec![sh.to_string_lossy().into_owned(), tmp.to_string_lossy().into_owned()];
-            if spec.program == "opencode" {
+
+            let mut script_argv: Vec<String> = if cfg!(windows) {
+                // Windows：直接执行下载到的 .cmd。不需要 powershell/sh 之类解释器，
+                // 因此也不受执行策略、`-File` 位置规则、5.1/7 首参差异的影响。
+                vec![tmp.to_string_lossy().into_owned()]
+            } else {
+                let sh = crate::env_path::find_program("sh")
+                    .map(|h| h.path)
+                    .or_else(|| crate::env_path::find_program("bash").map(|h| h.path))
+                    .ok_or("缺少 sh/bash，无法执行安装脚本")?;
+                vec![sh.to_string_lossy().into_owned(), tmp.to_string_lossy().into_owned()]
+            };
+            // opencode 的 --no-modify-path 是 POSIX 脚本的参数（Windows 已改走 npm 候选）
+            if !cfg!(windows) && spec.program == "opencode" {
                 script_argv.extend(OPENCODE_SCRIPT_ARGS.iter().map(|s| s.to_string()));
             }
             let exec = RunSpec { argv: script_argv };
@@ -759,7 +824,7 @@ fn sanitize_progress_line(line: &str) -> String {
 /// 这里两路各自转发），15 分钟超时 kill，退出码非零报错。
 /// 与 run_install（桥安装）的差异：argv 直接给定、失败不清理、事件类型为 CliInstallEvent。
 async fn run_argv(
-    _app: &AppHandle,
+    app: &AppHandle,
     spec: &RunSpec,
     on_event: &Option<Channel<CliInstallEvent>>,
 ) -> Result<(), String> {
@@ -769,12 +834,20 @@ async fn run_argv(
     let (program, args) = spec.argv.split_first().ok_or("空 argv")?;
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .env("PATH", crate::env_path::enhanced_path())
-        .env("HOME", std::env::var("HOME").unwrap_or_default())
+        .env("PATH", crate::embedded_runtime::enhanced_path_for_children(app))
         .env("npm_config_progress", "false")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // HOME **只在进程确实有值时透传**。此前是无条件 `.env("HOME", var("HOME").unwrap_or_default())`，
+    // 于是 GUI 启动的进程（Windows 上没有 HOME；macOS 的 launchd 打包版同样可能没有）
+    // 会被显式注入 `HOME=""`——包管理器据此解析缓存/配置路径会落到空路径（cwd 或盘根）。
+    // 不注入时子进程自身的 USERPROFILE 回退是正确行为，不该被应用主动破坏。
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        cmd.env("HOME", h);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(crate::NO_WINDOW_FLAG);
     let mut child = cmd.spawn().map_err(|e| format!("启动 {program} 失败: {e}"))?;
     let stdout = child.stdout.take().ok_or("无法读取安装输出")?;
     let stderr = child.stderr.take().ok_or("无法读取安装错误输出")?;
@@ -905,14 +978,53 @@ mod tests {
 
     #[test]
     fn cli_installable_any_candidate_hits() {
-        // codex：bun 或 npm 任一在即可装
+        // codex：bun 或 npm 任一在即可装（三平台候选一致）
         let codex = cli_spec("codex").unwrap();
-        assert!(cli_installable(codex, true, false));
-        assert!(cli_installable(codex, false, true));
-        assert!(!cli_installable(codex, false, false));
+        for win in [false, true] {
+            assert!(cli_installable(codex, true, false, win));
+            assert!(cli_installable(codex, false, true, win));
+            assert!(!cli_installable(codex, false, false, win));
+        }
         // claude 只有脚本候选 → 恒 installable（缺 curl/sh 由执行层报）
         let claude = cli_spec("claude").unwrap();
-        assert!(cli_installable(claude, false, false));
+        assert!(cli_installable(claude, false, false, false));
+        assert!(cli_installable(claude, false, false, true));
+    }
+
+    /// Windows 专用候选链：claude 换 URL（结构不变）、opencode 改判据（无脚本 → 依赖 npm）。
+    #[test]
+    fn windows_candidate_chain() {
+        // claude：POSIX 与 Windows 都是单条 Script，只是 URL 不同
+        let claude = cli_spec("claude").unwrap();
+        assert_eq!(claude.candidates_for(false).len(), 1);
+        assert_eq!(claude.candidates_for(true).len(), 1);
+        assert!(matches!(
+            claude.candidates_for(false)[0],
+            CliCandidateKind::Script { url: "https://claude.ai/install.sh" }
+        ));
+        assert!(matches!(
+            claude.candidates_for(true)[0],
+            CliCandidateKind::Script { url: "https://claude.ai/install.cmd" }
+        ));
+
+        // opencode：POSIX 是脚本（恒可装）；Windows 无脚本 → 改由 bun/npm 决定
+        let oc = cli_spec("opencode").unwrap();
+        assert!(matches!(oc.candidates_for(false)[0], CliCandidateKind::Script { .. }));
+        assert!(cli_installable(oc, false, false, false), "POSIX 脚本候选恒可装");
+        assert!(!cli_installable(oc, false, false, true), "Windows 无脚本且无 npm → 不可装");
+        assert!(cli_installable(oc, false, true, true), "Windows 有 npm → 可装");
+        assert!(cli_installable(oc, true, false, true), "Windows 有 bun → 可装");
+        assert!(oc
+            .candidates_for(true)
+            .iter()
+            .all(|c| matches!(c, CliCandidateKind::Package { pkg: "opencode-ai", .. })));
+
+        // 未登记 windows 链的（codex/omp/pi）→ 回落 candidates，三平台一致
+        for id in ["codex", "omp", "pi"] {
+            let s = cli_spec(id).unwrap();
+            assert!(s.windows.is_empty(), "{id} 不应有 Windows 专用链");
+            assert_eq!(s.candidates_for(true).len(), s.candidates.len());
+        }
     }
 
     #[test]

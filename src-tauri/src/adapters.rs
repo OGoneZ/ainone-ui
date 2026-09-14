@@ -388,7 +388,7 @@ fn cli_status(program: &str, runtime_ok: bool) -> AdapterStatus {
     let cli = crate::connector::cli_spec(program).map(|s| CliInstallInfo {
         display: s.display.into(),
         installable: runtime_ok
-            && crate::connector::cli_installable(s, true, true),
+            && crate::connector::cli_installable(s, true, true, cfg!(windows)),
     });
     let installable = cli.as_ref().is_some_and(|c| c.installable);
     AdapterStatus {
