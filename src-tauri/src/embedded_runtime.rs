@@ -178,14 +178,55 @@ fn resource_root(app: &tauri::AppHandle) -> Option<PathBuf> {
     app.path().resource_dir().ok().map(|d| d.join("resources"))
 }
 
+/// 内嵌 bun 目录（存在才返回），用于**注入子进程 PATH**。
+///
+/// 为什么必须进 PATH：`bun add --global` 装出的 CLI 是 bun 编译的 shim
+/// （如 Windows 的 `%USERPROFILE%\.bun\bin\omp.exe`，其 `.bunx` 记录目标 JS 路径），
+/// shim 在运行时要**在 PATH 上找到一个 `bun`**，否则直接 exit 255 报
+/// `error: bun is not installed in %PATH%`。内嵌 bun 是应用自带的运行时，
+/// 应当由应用自己提供，而不是要求用户另装一个——否则「一键安装」装完仍不可用
+/// （目标机实测：装是装成功了，跑不起来）。
+///
+/// dev 下 resources 未落位 → None，行为与改动前一致。
+pub fn bundled_bun_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let dir = bundled_bun_in(&resource_root(app)?, current_target_triple());
+    dir.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+}
+
+/// 子进程 PATH：增强目录 + **内嵌 bun 目录兜底**。
+///
+/// 内嵌 bun 放在**最后**，与 `resolve_bun_in` 的「system bun 优先，bundled 兜底」
+/// 保持同一优先级口径——两处若不一致，会出现「桥用 system bun 启动、但 PATH 上的
+/// `bun` 却是内嵌版」这种自相矛盾的状态。
+///
+/// 它解决的是「PATH 上一个 bun 都没有」这一真实故障：`bun add --global` 装出的 CLI
+/// 是 bun 编码的 shim（如 Windows 的 `%USERPROFILE%\.bun\bin\omp.exe`），运行时要能在
+/// PATH 上找到 `bun`，否则直接 exit 255 报 `error: bun is not installed in %PATH%`
+/// ——机器甲实测正是如此（装是装成功了，跑不起来）。
+/// 用户自己装了 bun 时，其 PATH 条目在前，仍然由用户的选择说了算。
+///
+/// dev 下 resources 会被 build script 拷到 `target/debug/resources/`，故此路径在
+/// dev 与打包版都可达；若确实取不到（如未跑 prepare-runtime）则退回原行为。
+pub fn enhanced_path_for_children(app: &tauri::AppHandle) -> String {
+    let base = crate::env_path::enhanced_path();
+    match bundled_bun_dir(app) {
+        Some(dir) => format!("{base}{}{}", crate::env_path::path_sep(), dir.to_string_lossy()),
+        None => base,
+    }
+}
+
 /// 跑 `<path> --version` 取版本号（5s 超时；失败 None 不阻塞调用方）。
 /// 诊断用途，spawn 主链路不调用。
 pub fn runtime_version(path: &Path) -> Option<String> {
-    let out = std::process::Command::new(path)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version").stdin(std::process::Stdio::null());
+    // 设置页「运行时诊断」触发；打包版无控制台，不抑制会闪窗
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::NO_WINDOW_FLAG);
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }

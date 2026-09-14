@@ -6,6 +6,8 @@
 #[cfg(test)]
 use std::path::Path;
 use std::process::Command;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 /// 读 cwd 的当前分支名（纯函数便于测试：git 调用注入）。
 #[cfg(test)]
@@ -18,9 +20,12 @@ pub(crate) fn current_branch(cwd: &str, mut git: impl FnMut(&str, &str) -> Resul
 
 #[tauri::command]
 pub fn git_current_branch(cwd: String) -> Result<String, String> {
-    let out = Command::new("git")
-        .current_dir(&cwd)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+    let mut cmd = Command::new("git");
+    cmd.current_dir(&cwd).args(["rev-parse", "--abbrev-ref", "HEAD"]);
+    // 每次查分支都起一次 git；打包版无控制台，不抑制会每查一次闪一个黑框
+    #[cfg(windows)]
+    cmd.creation_flags(crate::NO_WINDOW_FLAG);
+    let out = cmd
         .output()
         .map_err(|e| format!("git 不可用: {e}"))?;
     if !out.status.success() {

@@ -155,7 +155,9 @@ pub async fn spawn_inner(
         .command(&resolved)
         .args(args)
         .set_raw_out(true)
-        .env("PATH", crate::env_path::enhanced_path())
+        // 内嵌 bun 目录置 PATH 首部：`bun add --global` 装出的 CLI 是 bun shim
+        // （如 Windows 的 omp.exe），运行时要能在 PATH 上找到 bun，否则 exit 255。
+        .env("PATH", crate::embedded_runtime::enhanced_path_for_children(app))
         // 登录 shell 环境（rc 的 export + TERM 兜底）铺底，bridge 专属注入压在其上。
         // 打包版只继承 12 个变量，此前 Skill 读 OPENAI_API_KEY 一类恒为空即此故。
         .envs(crate::env_path::login_shell_env_for_child())
@@ -205,7 +207,7 @@ fn spawn_bridge(
         .arg(&bridge.entry)
         .args(args)
         .set_raw_out(true)
-        .env("PATH", crate::env_path::enhanced_path())
+        .env("PATH", crate::embedded_runtime::enhanced_path_for_children(app))
         .envs(crate::env_path::login_shell_env_for_child())
         .envs(bridge_env_inject(spec.program));
     if !cwd.is_empty() {
