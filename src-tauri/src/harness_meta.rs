@@ -857,42 +857,85 @@ pub(crate) fn omp_api_key_present(home: Option<&Path>) -> bool {
         .is_some()
 }
 
-/// OMP 会话默认模型联动（P32g 实测 2026-09-09）：OMP 新会话的默认模型不读
-/// models.yml 的 models[0]，只认 ~/.omp/agent/agent.db settings 表的
-/// modelRoles.default（JSON，模型 ref 形态 "ainone/<id>"；yml defaultModel 字段无效）。
-/// 应用切 omp 模型时同步写它，否则 OMP 默认停在本机 ollama 自动发现值（如 bge-m3，
-/// 一个不能对话的 embedding 模型），侧栏显示与会话实际模型脱节。
-/// 失败不致命（调用方只告警）：agent.db 缺失/损坏不应阻塞模型写回。
+/// OMP 会话默认模型联动。
+///
+/// **历史修正（P46，2026-09-13 实测）**：本函数此前用外部 `sqlite3` 命令写
+/// `~/.omp/agent/agent.db` 的 settings 表。该做法有两重问题：
+///
+///   1. **Windows 上必然失败**——系统不自带 `sqlite3.exe`（目标机实测 `<not found>`）。
+///   2. **在 macOS/Linux 上也已失效**——OMP 现用 `bun:sqlite`（内置，无外部命令），
+///      且 **`config.yml` 是权威设置源**：隔离 HOME 对照实验证明，`config.yml` 一旦存在，
+///      `agent.db` 的 settings 表就被完全忽略（它只是旧安装的迁移来源）。
+///      本机 mac 即活证据：db 里是 `glm-5.3`（写入时间 09-12 07:26，**晚于** yml 的
+///      09-11 21:25），而实际生效值来自 `config.yml` 的 `deepseek/deepseek-v4.1-flash`
+///      ——说明写入确实发生了，OMP 只是不看。
+///
+/// 现改用 OMP 官方的非交互配置入口 `omp config set/get`。两个实测约束：
+///   - **点号路径不通**：`omp config set modelRoles.default x` → `Unknown setting`
+///     （schema 校验按 key 精确命中）。必须整条 record 写回。
+///   - **整键是覆盖**：故必须先 `get` 出当前 record、只改 `default`、再 `set` 回去，
+///     否则会清掉用户的 `plan`/`smol`/`vision` 等其他模型角色。
+///
+/// 失败不致命（调用方只告警）：OMP 未装 / 不在 PATH / 写失败都不应阻塞模型写回。
 pub(crate) fn omp_set_default_model(model: &str) -> Result<(), String> {
-    let home = dirs::home_dir().ok_or("找不到家目录")?;
-    omp_set_default_model_at(&home.join(".omp/agent/agent.db"), model)
+    let omp = crate::env_path::find_program("omp")
+        .map(|h| h.path)
+        .ok_or("未找到 omp 命令（无法调用 omp config）")?;
+    omp_set_default_model_with(&omp, model)
 }
 
-/// 注入式实现（db 路径可注入便于测试）。
-fn omp_set_default_model_at(db_path: &Path, model: &str) -> Result<(), String> {
-    if !db_path.exists() {
-        // 无 agent.db（OMP 从未运行过）→ 无默认模型概念可联动，跳过
-        return Ok(());
+/// 注入式实现（omp 路径可注入便于测试）。
+fn omp_set_default_model_with(omp: &Path, model: &str) -> Result<(), String> {
+    // 1. 读回现有 record。OMP 从未跑过时 `config get` 会给出默认值（通常 `{}`）而非报错；
+    //    真报错（如未初始化）就当作空 record 继续，避免因读失败而放弃联动。
+    let current = run_omp_config(omp, &["config", "get", "modelRoles"]).unwrap_or_default();
+    // 2. 合并 default，保留用户已有的其它角色
+    let merged = merge_omp_model_roles(&current, &format!("ainone/{model}"));
+    // 3. 整条写回
+    run_omp_config(omp, &["config", "set", "modelRoles", &merged])?;
+    log::info!("[harness_meta] omp 默认模型已联动 → ainone/{model}");
+    Ok(())
+}
+
+/// 跑一次 `omp config ...`，返回 stdout（trim 后）。非零退出 → Err（含 stderr 摘要）。
+fn run_omp_config(omp: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(omp);
+    cmd.args(args)
+        .env("PATH", crate::env_path::enhanced_path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // 打包版无控制台，不抑制会闪窗（omp 是 bun 编译的 shim，起进程即弹）
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::NO_WINDOW_FLAG);
     }
-    // model 仅作 JSON 字符串值（serde_json 已转义），SQL 单引号再翻倍防注入
-    let json = serde_json::json!({ "default": format!("ainone/{model}") }).to_string();
-    let literal = json.replace('\'', "''");
-    let sql = format!(
-        "insert or replace into settings(key, value, updated_at) values ('modelRoles', '{literal}', strftime('%s','now'));"
-    );
-    let out = std::process::Command::new("sqlite3")
-        .arg(db_path)
-        .arg(&sql)
+    let out = cmd
         .output()
-        .map_err(|e| format!("调用 sqlite3 失败: {e}"))?;
+        .map_err(|e| format!("调用 omp config 失败: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "sqlite3 写入失败: {}",
+            "omp config {} 失败: {}",
+            args.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    log::info!("[harness_meta] omp 默认模型已联动 → ainone/{model}");
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// 纯函数：把 `modelRoles` record 里的 `default` 换成新值，**其余角色原样保留**。
+///
+/// 入参是 `omp config get modelRoles` 的 stdout（JSON 对象字符串，如
+/// `{"default":"ainone/x","smol":"..."}`）。无法解析时按空 record 处理——
+/// 宁可只写 default，也不要因为读回来的东西不干净而整条放弃。
+fn merge_omp_model_roles(current: &str, new_default: &str) -> String {
+    let mut map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(current)
+        .ok()
+        .and_then(|v: serde_json::Value| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert("default".to_string(), serde_json::Value::String(new_default.to_string()));
+    serde_json::Value::Object(map).to_string()
 }
 
 /// OpenCode opencode.json 的 provider.<ainone|首个含 baseURL>.options.apiKey
@@ -946,50 +989,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn omp_default_model_sync_writes_settings_table() {
-        // P32g 联动回归：OMP 新会话默认模型只认 agent.db settings.modelRoles.default
-        //（不认 yml models[0]）。切模型后必须同步写入，否则 OMP 停在本机 ollama
-        // 自动发现值（bge-m3，不能对话）——侧栏/设置页显示脱节的根因。
-        let dir = std::env::temp_dir().join(format!("omp-sync-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("agent.db");
-        // 建表（模拟 OMP 生成的 schema）
-        std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg("create table settings(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)")
-            .output()
-            .expect("sqlite3 可用");
-        omp_set_default_model_at(&db, "saver/glm-5.3-flash").unwrap();
-        let out = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg("select value from settings where key='modelRoles'")
-            .output()
-            .unwrap();
-        let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        assert_eq!(value, r#"{"default":"ainone/saver/glm-5.3-flash"}"#);
-        // 二次写入 = 覆盖（幂等）
-        omp_set_default_model_at(&db, "claude-opus-4.7").unwrap();
-        let out = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg("select value from settings where key='modelRoles'")
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout).trim(),
-            r#"{"default":"ainone/claude-opus-4.7"}"#
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+    fn omp_model_roles_merge_preserves_other_roles() {
+        // P46 核心：`omp config set modelRoles <json>` 是**整条覆盖**，
+        // 故必须把现有 record 合并后再写回，否则用户的其它模型角色被清空。
+        let current = r#"{"default":"ainone/old","smol":"ainone/tiny","plan":"ainone/big"}"#;
+        let merged = merge_omp_model_roles(current, "ainone/new");
+        let v: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(v["default"], "ainone/new");
+        assert_eq!(v["smol"], "ainone/tiny", "smol 角色不得丢失");
+        assert_eq!(v["plan"], "ainone/big", "plan 角色不得丢失");
     }
 
     #[test]
-    fn omp_default_model_sync_skips_missing_db() {
-        // OMP 从未运行（无 agent.db）→ 静默跳过不报错（无默认模型概念可联动）
-        let dir = std::env::temp_dir().join(format!("omp-sync-miss-{}", std::process::id()));
+    fn omp_model_roles_merge_handles_empty_and_garbage() {
+        // 空 record（OMP 未初始化）→ 只写 default
+        let v: serde_json::Value =
+            serde_json::from_str(&merge_omp_model_roles("", "ainone/x")).unwrap();
+        assert_eq!(v["default"], "ainone/x");
+        assert_eq!(v.as_object().unwrap().len(), 1);
+        // 读回来的不是 JSON 对象（含 rc 噪声/空行）→ 按空 record 处理，不整体放弃
+        for junk in ["not json", "[]", "null", "\n\n"] {
+            let v: serde_json::Value =
+                serde_json::from_str(&merge_omp_model_roles(junk, "ainone/x")).unwrap();
+            assert_eq!(v["default"], "ainone/x", "junk={junk:?} 时应退化为只写 default");
+        }
+    }
+
+    /// 端到端（unix）：用假 omp 脚本验证「先 get 合并、再 set」的两次调用与最终载荷。
+    /// 这是对 `omp config` 交互契约的回归——契约写错的话（如用点号路径）真实 omp 会报
+    /// `Unknown setting`，而那只有真机能发现。
+    #[test]
+    #[cfg(unix)]
+    fn omp_set_default_model_merges_before_writing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("omp-cfg-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let result = omp_set_default_model_at(&dir.join("agent.db"), "m1");
-        assert!(result.is_ok(), "缺失 db 应跳过而非报错: {result:?}");
+        let log = dir.join("calls.log");
+        let fake = dir.join("omp");
+        // 假 omp：get 时回一个含其它角色的 record，并记录全部调用
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$2\" = \"get\" ]; then echo '{{\"default\":\"ainone/old\",\"smol\":\"ainone/tiny\"}}'; fi\nexit 0\n",
+            log = log.display()
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        omp_set_default_model_with(&fake, "glm-5.3-flash").unwrap();
+
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("config get modelRoles"), "应先读回: {calls}");
+        assert!(calls.contains("config set modelRoles"), "再整条写回: {calls}");
+        // 写回的载荷必须保留 smol——这正是「整键覆盖」灾难的回归点。
+        // 只断言「含新 default」不够：那样漏掉合并逻辑也照样通过。
+        let set_line = calls
+            .lines()
+            .find(|l| l.contains("config set modelRoles"))
+            .expect("应有 set 调用");
+        let payload = set_line
+            .split("config set modelRoles ")
+            .nth(1)
+            .expect("set 行应带 JSON 载荷");
+        let v: serde_json::Value = serde_json::from_str(payload).expect("载荷应是合法 JSON");
+        assert_eq!(v["default"], "ainone/glm-5.3-flash");
+        assert_eq!(v["smol"], "ainone/tiny", "合并后不得丢掉 smol: {calls}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// omp 不可用（未装/不在 PATH）时跳过联动，不报错也不阻塞模型写回。
+    #[test]
+    #[cfg(unix)]
+    fn omp_set_default_model_no_omp_is_non_fatal() {
+        let dir = std::env::temp_dir().join(format!("omp-noomp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 指向一个不存在的可执行文件 → omp_set_default_model_with 应返回 Err
+        let missing = dir.join("nope");
+        let r = omp_set_default_model_with(&missing, "m1");
+        assert!(r.is_err(), "缺失 omp 应报错（调用方只 warn，不阻塞）");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

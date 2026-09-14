@@ -868,8 +868,10 @@ pub fn harness_config_save(app: tauri::AppHandle, input: HarnessConfigInput) -> 
         std::fs::copy(&path, &bak).map_err(|e| format!("备份失败: {e}"))?;
     }
     std::fs::write(&path, new_text).map_err(|e| format!("写入配置失败: {e}"))?;
-    // omp 专属：OMP 的会话默认模型不读 models.yml 的 models[0]，只认 agent.db
-    // settings 表的 modelRoles.default（实测 2026-09-09；yml defaultModel 字段无效）。
+    // omp 专属：OMP 的会话默认模型不读 models.yml 的 models[0]，权威来源是
+    // `~/.omp/agent/config.yml` 的 modelRoles.default（**不是** agent.db——P46 实测：
+    // config.yml 一旦存在，agent.db 的 settings 表就被 OMP 完全忽略，它只是旧安装的
+    // 迁移来源）。写入走 OMP 官方入口 `omp config set`，见 harness_meta 的同名函数。
     // 不同步它，用户切的模型只落 yml，OMP 新会话仍用旧默认（如本机 ollama 的
     // bge-m3）——侧栏与会话实际模型脱节的根因。
     if input.program == "omp" {
