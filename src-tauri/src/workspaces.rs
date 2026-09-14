@@ -59,8 +59,11 @@ fn save_all(app: &tauri::AppHandle, list: &[Workspace]) -> Result<(), String> {
 }
 
 pub(crate) fn normalize_path(p: &str) -> String {
-    // 轻量规范化：去尾部斜杠 + 小写比较（macOS 默认大小写不敏感）
-    p.trim_end_matches('/').to_lowercase()
+    // 轻量规范化：去尾部分隔符 + 小写比较（macOS 默认大小写不敏感）。
+    // 分隔符两平台都要去——Windows 路径用 `\`，只去 `/` 会让
+    // `C:\proj\` 与 `C:\proj` 被判成两个不同工作区（重复入库、会话归组错乱）。
+    // 前端 src/lib/normPath.ts 是同一语义，**改这里必须同步改那边**。
+    p.trim_end_matches(['/', '\\']).to_lowercase()
 }
 
 #[cfg(test)]

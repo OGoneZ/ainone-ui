@@ -7,9 +7,19 @@ export interface FileRef {
   path: string;
 }
 
-/** 是否绝对路径（ACP 只认绝对路径；本客户端主要面向 macOS/Linux） */
+/**
+ * 是否绝对路径（ACP 只认绝对路径）。
+ *
+ * 三种形态都算绝对：
+ *   - POSIX：`/abs/path`
+ *   - Windows 盘符：`C:\path` 或 `C:/path`
+ *   - Windows UNC：`\\server\share`
+ *
+ * 此前只认 `startsWith("/")`，于是 Windows 上**所有**拖入的文件都被
+ * `filterAbsoluteFiles` 静默丢弃（`@file` 引用功能整体不可用）。
+ */
 export function isAbsolutePath(path: string): boolean {
-  return path.startsWith("/");
+  return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
 }
 
 /** 把一批文件引用拼成传给 harness 的文本（多文件换行；空集输出空串） */
