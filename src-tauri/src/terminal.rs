@@ -314,6 +314,11 @@ fn kill_terminal_tree(pid: u32) {
 /// 抽出来单测，是为了锁住两个语义（改错了只有真机关 tab 时才发现）：
 ///   - `/T` 连子孙一起清（对应 POSIX 的负 pgid 杀进程组；少了它 vim/less 留孤儿）
 ///   - `/F` 强制（对应 SIGKILL 档位；少了它遇到确认提示会挂住）
+///
+/// `any(windows, test)`：仅在 Windows 构建与测试构建里存在。POSIX 的正式构建用不到它，
+/// 若照常编译会多出一条 dead_code 警告（本仓警告已不少，不给后来者添噪声）；
+/// 而测试构建保留它，是为了让这段 Windows 逻辑在 macOS 上也能被单测覆盖。
+#[cfg(any(windows, test))]
 fn taskkill_args(pid: u32) -> [String; 4] {
     ["/PID".into(), pid.to_string(), "/T".into(), "/F".into()]
 }
