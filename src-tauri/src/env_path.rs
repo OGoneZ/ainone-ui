@@ -531,7 +531,7 @@ fn fetch_login_shell_env() -> Option<HashMap<String, String>> {
 /// Windows 分支是**防御性**的：`fetch_login_shell_env` 已在 Windows 提前返回，
 /// 当前走不到这里；但若将来放开（例如支持 Git Bash 的抓取），Windows 没有 `kill`
 /// 命令，留着旧写法会静默失败并泄漏进程。
-fn kill_by_pid(pid: u32) {
+pub(crate) fn kill_by_pid(pid: u32) {
     #[cfg(unix)]
     {
         let _ = std::process::Command::new("kill").arg(pid.to_string()).output();

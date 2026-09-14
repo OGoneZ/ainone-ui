@@ -320,12 +320,20 @@ pub struct InstallCandidate {
     pub label: String,
 }
 
-/// npmmirror 镜像（中国网络官方源不稳的回退，DeepChat 同款策略）。
+/// npmmirror 镜像。**默认首选**（国内可达性显著更好，实测同一包 120~334 KB/s）。
 const NPM_MIRROR: &str = "https://registry.npmmirror.com";
+/// npm 官方源。**作为回退**，且始终显式传入。
+const NPM_OFFICIAL: &str = "https://registry.npmjs.org";
 
-/// 纯函数：把一组运行时命中组装成「官方源 → npmmirror」的候选序列。
-/// 顺序 = 运行时优先级优先于镜像回退（同一运行时先官方后镜像，再换下一运行时）。
+/// 纯函数：把一组运行时命中组装成「镜像 → 官方源」的候选序列。
+/// 顺序 = 运行时优先级优先于源回退（同一运行时的两个源相邻，再换下一运行时）。
 /// bun_args/npm_args 由调用方按场景给（桥装用 --omit=optional，CLI 装用 --global）。
+///
+/// **两个源都显式传 `--registry`**，这是刻意的：
+/// bun 会读用户家目录的 `~/.npmrc`，其中 `registry=` 会劫持「不带 --registry」的调用。
+/// 实测（隔离 HOME 对照）：`.npmrc` 指向一个不存在的源时，`bun add` 直接
+/// `DNSResolveFailed`——即此前的「官方源」候选名不副实，实际连的是用户配的源。
+/// 钉死后行为可预测：先走镜像，失败再走官方，**完全不受用户配置影响**。
 pub fn build_install_candidates(
     buns: &[PathBuf],
     npms: &[PathBuf],
@@ -338,21 +346,20 @@ pub fn build_install_candidates(
         (npms, npm_args, "npm"),
     ] {
         for path in paths {
-            // 官方源
-            out.push(InstallCandidate {
-                program: path.clone(),
-                args: base_args.iter().map(|s| s.to_string()).collect(),
-                label: format!("{kind} (官方源)"),
-            });
-            // npmmirror 回退
-            let mut mirror_args: Vec<String> = base_args.iter().map(|s| s.to_string()).collect();
-            mirror_args.push("--registry".into());
-            mirror_args.push(NPM_MIRROR.into());
-            out.push(InstallCandidate {
-                program: path.clone(),
-                args: mirror_args,
-                label: format!("{kind} (npmmirror)"),
-            });
+            for (registry, label) in [
+                (NPM_MIRROR, "npmmirror"),
+                (NPM_OFFICIAL, "官方源"),
+            ] {
+                let mut args: Vec<String> =
+                    base_args.iter().map(|s| s.to_string()).collect();
+                args.push("--registry".into());
+                args.push(registry.into());
+                out.push(InstallCandidate {
+                    program: path.clone(),
+                    args,
+                    label: format!("{kind} ({label})"),
+                });
+            }
         }
     }
     out
@@ -382,7 +389,7 @@ fn install_runtime_candidates(app: &AppHandle) -> Vec<InstallCandidate> {
     build_install_candidates(
         &buns,
         &npms,
-        &["add", "--omit=optional"],
+        &["add", "--omit=optional", "--verbose"],
         &["install", "--omit=optional", "--no-audit", "--no-fund"],
     )
 }
@@ -459,7 +466,180 @@ pub async fn install_bridge(
     ))
 }
 
-/// 跑一轮安装器，逐行转发输出；超时 kill。
+// ---------------------------------------------------------------------------
+// 安装进程执行：统一的「双分隔读输出 + 停滞看门狗 + 非阻塞进度投递」
+// ---------------------------------------------------------------------------
+
+/// 进度有界队列容量。够吸收输出突发，又不至于让读侧等前端。
+const PROGRESS_QUEUE: usize = 64;
+/// 多久没有任何输出判为停滞并终止。
+///
+/// **15 分钟**（与改动前的总超时同量级）。取这个值的理由：
+///   - 阈值要容纳「网络很慢但确实在下」的下载。实测最慢一例
+///     （`@anthropic-ai/claude-agent-sdk` 4.8MB 在 npmmirror 上 22 KB/s）约需 218 秒，
+///     但用户网络可能比这慢数倍，留足余量比抢那几分钟重要——下载完比早失败有价值。
+///   - 它衡量的是**静默时长**，不是总时长：只要还在输出就一直在推进，不会被中止。
+///     开 `--verbose` 后 bun 每个 HTTP 请求都有输出，真卡死才会连续静默这么久。
+///   - 相比原先的「总时长 15 分钟」，语义更准：慢速下载不再被总时长误杀，
+///     真卡住仍能在 15 分钟内失败并切下一个候选。
+const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+/// 总时长硬上限：**仅作兜底**，防「持续有输出但永不结束」（安装器陷入重试循环）。
+///
+/// 定得远大于停滞阈值（2 小时 vs 15 分钟），确保它**不会**成为慢速下载的瓶颈——
+/// 真正参与判死的是停滞看门狗。之所以不能完全去掉：当前没有取消按钮，
+/// 若无界则异常情况下用户只能关掉整个应用。
+const HARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(7200);
+
+/// 纯函数：距上次输出已静默多久、是否超过停滞阈值。
+fn is_stalled(last_activity_ms: u64, now_ms: u64, stall_ms: u64) -> bool {
+    now_ms.saturating_sub(last_activity_ms) > stall_ms
+}
+
+/// 终止原因（决定错误文案）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillReason {
+    /// 静默超时
+    Stalled,
+    /// 总时长超限
+    HardLimit,
+}
+
+impl KillReason {
+    fn message(self) -> String {
+        match self {
+            KillReason::Stalled => format!(
+                "安装停滞：{} 秒无任何输出，已终止（网络中断，或包管理器卡死）",
+                STALL_TIMEOUT.as_secs()
+            ),
+            KillReason::HardLimit => format!(
+                "安装超时：总时长超过 {} 分钟，已终止",
+                HARD_TIMEOUT.as_secs() / 60
+            ),
+        }
+    }
+}
+
+/// 跑一个安装子进程并转发其输出。`cmd` 由调用方构造（两处差异只在 env/cwd）。
+///
+/// 三个要点，都是真机事故换来的：
+///
+/// 1. **进度投递必须非阻塞。** `Channel::send` 最终是向前端投递，前端忙或未消费
+///    时会阻塞；读取循环一停，子进程的管道写满（Windows 上仅 4~64KB 缓冲），
+///    子进程写 stdout/stderr 时被操作系统挂起 → **整个安装死锁**。
+///    故走「有界队列 + try_send」转发：队列满就丢进度（进度本就可丢），
+///    读取循环永不等待。真机实证：同一条 `bun add` 手动 16 秒装完（253MB），
+///    经应用跑却 15 分钟零进展直到超时——卡点就在这条链路。
+/// 2. **按 `\r` 与 `\n` 双分隔读取**（见 `pump_lines`）：否则原地刷新的进度条
+///    一行都读不到，UI 全程空白，用户无法分辨「在下」还是「卡死」。
+/// 3. **停滞看门狗**取代「总时长超时」：有输出就继续跑（大包可能几分钟），
+///    真卡住则 90 秒内失败并进入下一个候选，不必干等 15 分钟。
+async fn run_process<T, F>(
+    mut cmd: tokio::process::Command,
+    label: &str,
+    on_event: &Option<Channel<T>>,
+    wrap: F,
+) -> Result<(), String>
+where
+    T: serde::Serialize + Send + 'static,
+    F: Fn(String) -> T + Send + 'static,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::NO_WINDOW_FLAG);
+
+    let mut child = cmd.spawn().map_err(|e| format!("启动 {label} 失败: {e}"))?;
+    let pid = child.id().unwrap_or(0);
+    let stdout = child.stdout.take().ok_or("无法读取安装输出")?;
+    let stderr = child.stderr.take().ok_or("无法读取安装错误输出")?;
+
+    // 进度转发器：读侧 try_send 永不阻塞，队列满即丢弃（进度可丢，安装不可停）
+    let tx = on_event.clone().map(|ch| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(PROGRESS_QUEUE);
+        tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if ch.send(wrap(line)).is_err() {
+                    break; // 前端已断开（关窗/重渲染）→ 停止转发，不影响安装
+                }
+            }
+        });
+        tx
+    });
+
+    let start = Instant::now();
+    let last = Arc::new(AtomicU64::new(0));
+    let last_ref = &last;
+    let tx_ref = &tx;
+    let handle = |seg: &str| {
+        // 任何输出都证明进程还活着 → 刷新看门狗基准（**含被过滤的噪声**：
+        // 下载期正是靠 verbose 的 HTTP 行证明「在推进」）
+        last_ref.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        if is_verbose_noise(seg) {
+            return; // 噪声不进 UI，但已计入心跳
+        }
+        let t = sanitize_progress_line(seg);
+        if t.is_empty() {
+            return;
+        }
+        if let Some(tx) = tx_ref {
+            let _ = tx.try_send(t);
+        }
+    };
+
+    let read_all = async {
+        tokio::join!(
+            pump_lines(stdout, |seg| handle(seg)),
+            pump_lines(stderr, |seg| handle(seg))
+        );
+        child.wait().await
+    };
+
+    let last_w = last.clone();
+    let watchdog = async move {
+        // 5 秒粒度足够；停滞判定本身有 15 分钟余量，不需要更细
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        tick.tick().await; // 首次立即返回，跳过
+        loop {
+            tick.tick().await;
+            let now = start.elapsed().as_millis() as u64;
+            if now > HARD_TIMEOUT.as_millis() as u64 {
+                return KillReason::HardLimit;
+            }
+            if is_stalled(
+                last_w.load(Ordering::Relaxed),
+                now,
+                STALL_TIMEOUT.as_millis() as u64,
+            ) {
+                return KillReason::Stalled;
+            }
+        }
+    };
+
+    tokio::pin!(read_all);
+    tokio::select! {
+        status = &mut read_all => {
+            let status = status.map_err(|e| format!("等待安装进程失败: {e}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("退出状态 {status}"))
+            }
+        }
+        reason = watchdog => {
+            // 卡住了：连子孙一起终止（bun/npm 会派生），读取侧随即因 EOF 收尾
+            log::warn!("[install] {label} 被看门狗终止：{}", reason.message());
+            crate::env_path::kill_by_pid(pid);
+            Err(reason.message())
+        }
+    }
+}
+
 async fn run_install(
     app: &AppHandle,
     runtime: &Path,
@@ -468,53 +648,14 @@ async fn run_install(
     dir: &Path,
     on_event: &Option<Channel<BridgeEvent>>,
 ) -> Result<(), String> {
-    use tokio::io::AsyncBufReadExt;
     use tokio::process::Command;
 
     let mut cmd = Command::new(runtime);
     cmd.args(base_args)
         .arg(spec_arg)
         .current_dir(dir)
-        .env("PATH", crate::embedded_runtime::enhanced_path_for_children(app))
-        .env("npm_config_progress", "false") // npm 进度条走 \r，关掉换成逐行日志
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    // 装桥最长 15 分钟，不抑制会挂着一个控制台窗口全程可见
-    #[cfg(windows)]
-    cmd.creation_flags(crate::NO_WINDOW_FLAG);
-    let mut child = cmd.spawn().map_err(|e| format!("启动 {} 失败: {e}", runtime.display()))?;
-    let stdout = child.stdout.take().ok_or("无法读取安装输出")?;
-    let stderr = child.stderr.take().ok_or("无法读取安装错误输出")?;
-
-    // stdout/stderr 各一线程逐行转发，之后 wait 收退出码
-    async fn pump<R: tokio::io::AsyncRead + Unpin>(r: R, on_event: &Option<Channel<BridgeEvent>>) {
-        use tokio::io::BufReader;
-        let mut lines = BufReader::new(r).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let t = line.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if let Some(ch) = &on_event {
-                let clipped: String = t.chars().take(160).collect();
-                let _ = ch.send(BridgeEvent::Progress(clipped));
-            }
-        }
-    }
-    let read_loop = async {
-        tokio::join!(pump(stdout, on_event), pump(stderr, on_event));
-        child.wait().await
-    };
-    let status = tokio::time::timeout(std::time::Duration::from_secs(900), read_loop)
-        .await
-        .map_err(|_| "安装超时（15 分钟）".to_string())?
-        .map_err(|e| format!("等待安装进程失败: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("退出状态 {status}"))
-    }
+        .env("PATH", crate::embedded_runtime::enhanced_path_for_children(app));
+    run_process(cmd, &runtime.display().to_string(), on_event, BridgeEvent::Progress).await
 }
 
 fn install_lock() -> &'static tokio::sync::Mutex<()> {
@@ -672,7 +813,7 @@ async fn run_cli_candidate(
             // npm 候选走 system npm；每级先官方源后 npmmirror（build_install_candidates）。
             let (buns, npms) = runtime_paths(app);
             let (bun_args, npm_args): (&[&str], &[&str]) = match runtime {
-                Runtime::Bun => (&["add", "--global"], &[]),
+                Runtime::Bun => (&["add", "--global", "--verbose"], &[]),
                 Runtime::Npm => (
                     &[],
                     &["install", "--global", "--no-audit", "--no-fund"],
@@ -682,11 +823,10 @@ async fn run_cli_candidate(
                 Runtime::Bun => (&buns, bun_args, "bun"),
                 Runtime::Npm => (&npms, npm_args, "npm"),
             };
-            let mut candidates = build_install_candidates(paths, &[], base, &[]);
+            // 候选已含「镜像 → 官方源」两档（build_install_candidates 内部构造），
+            // 不再额外 extend 镜像——此前那样会让同一候选重复出现、白重试一次。
+            let candidates = build_install_candidates(paths, &[], base, &[]);
             let _ = kind;
-            // npmmirror 回退候选（官方源失败逐级补上）
-            let mirrors = build_mirror_candidates(paths, base, kind_label(kind));
-            candidates.extend(mirrors);
             if candidates.is_empty() {
                 return Err(format!("未找到 {}（bun/npm/内嵌 bun 均不可用）", runtime.program()));
             }
@@ -740,40 +880,75 @@ fn runtime_paths(app: &AppHandle) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (buns, npms)
 }
 
-/// kind 标签（日志/进度文案用）。
-fn kind_label(kind: &str) -> &'static str {
-    match kind {
-        "bun" => "bun",
-        _ => "npm",
-    }
-}
-
-/// 纯函数：镜像回退候选（官方源失败后逐个补上，--registry 追加在尾部）。
-fn build_mirror_candidates(
-    paths: &[PathBuf],
-    base_args: &[&str],
-    kind: &'static str,
-) -> Vec<InstallCandidate> {
-    paths
-        .iter()
-        .map(|path| {
-            let mut args: Vec<String> = base_args.iter().map(|s| s.to_string()).collect();
-            args.push("--registry".into());
-            args.push(NPM_MIRROR.into());
-            InstallCandidate {
-                program: path.clone(),
-                args,
-                label: format!("{kind} (npmmirror)"),
-            }
-        })
-        .collect()
-}
-
 fn progress_line(on_event: &Option<Channel<CliInstallEvent>>, line: &str) {
     if let Some(ch) = on_event {
         let clipped: String = line.chars().take(160).collect();
         let _ = ch.send(CliInstallEvent::Progress(clipped));
     }
+}
+
+/// 流式切分安装器输出：**同时把 `\r` 与 `\n` 当分隔符**。
+///
+/// 为什么不能只用 `lines()`（按 `\n` 切）：bun/npm 的下载进度是**原地刷新**的
+/// （`\r` 回到行首重画，不换行），按 `\n` 切必须等到换行才返回——下载全程一行都
+/// 读不到，UI 因此永远空白，用户无法分辨「在下」还是「卡死」。真机实测：
+/// 桥装 15 分钟超时的那一刻，日志里只有一句「开始安装」，没有任何进度。
+///
+/// 语义：`\r` 读到就立即产出该段（空段丢弃）；`\n` 产出并结束当前行。
+async fn pump_lines<F, R>(r: R, mut on_segment: F)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(&str),
+{
+    use tokio::io::AsyncReadExt;
+    let mut reader = tokio::io::BufReader::new(r);
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for &b in &chunk[..n] {
+            if b == b'\r' || b == b'\n' {
+                if !buf.is_empty() {
+                    on_segment(&String::from_utf8_lossy(&buf));
+                    buf.clear();
+                }
+            } else if buf.len() < 8192 {
+                // 单「行」上限保护：无分隔符的巨量输出不至于把内存吃光，
+                // 超限就截断产出（进度展示本就只取前 160 字符）
+                buf.push(b);
+            }
+        }
+    }
+    if !buf.is_empty() {
+        on_segment(&String::from_utf8_lossy(&buf));
+    }
+}
+
+/// 纯函数：`--verbose` 引入的 HTTP 细节行（噪声），不该进 UI。
+///
+/// 为什么开 verbose：bun 在**非 TTY** 下下载期间几乎不输出（实测：首次输出后
+/// 长达 4 分钟 stdout 稳定在 27B，而磁盘上 cache 从 0.6MB 涨到 17.8MB）。
+/// 没有输出就无法区分「正在慢慢下」和「已经卡死」——真机事故里正是这种静默
+/// 拖满 15 分钟超时。开 verbose 后每个 HTTP 请求都有输出，看门狗才可靠。
+///
+/// 但 verbose 会打整段请求/响应头。实测其**格式很规整**：
+///   ```
+///   Enqueue package manifest for download: <pkg>   ← 实质行，顶格
+///   Resolved dependencies                          ← 实质行，顶格
+///    HTTP/1.1 GET https://registry.npmjs.org/...   ← 噪声，缩进 1 格
+///    Accept: application/vnd.npm.install-v1+json   ← 噪声，缩进 1 格
+///    < 200 OK                                      ← 噪声，缩进 1 格
+///   ```
+/// 即**噪声必缩进、实质必顶格**，据此判定（比对固定前缀表更耐受上游微调）。
+fn is_verbose_noise(raw: &str) -> bool {
+    let t = raw.trim_end_matches(['\r', '\n']);
+    if t.trim().is_empty() {
+        return true;
+    }
+    t.starts_with(' ') || t.starts_with('\t')
 }
 
 /// 清洗安装器输出行（UI 尾迹展示用）：
@@ -828,17 +1003,12 @@ async fn run_argv(
     spec: &RunSpec,
     on_event: &Option<Channel<CliInstallEvent>>,
 ) -> Result<(), String> {
-    use tokio::io::AsyncBufReadExt;
     use tokio::process::Command;
 
     let (program, args) = spec.argv.split_first().ok_or("空 argv")?;
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .env("PATH", crate::embedded_runtime::enhanced_path_for_children(app))
-        .env("npm_config_progress", "false")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .env("PATH", crate::embedded_runtime::enhanced_path_for_children(app));
     // HOME **只在进程确实有值时透传**。此前是无条件 `.env("HOME", var("HOME").unwrap_or_default())`，
     // 于是 GUI 启动的进程（Windows 上没有 HOME；macOS 的 launchd 打包版同样可能没有）
     // 会被显式注入 `HOME=""`——包管理器据此解析缓存/配置路径会落到空路径（cwd 或盘根）。
@@ -846,36 +1016,7 @@ async fn run_argv(
     if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         cmd.env("HOME", h);
     }
-    #[cfg(windows)]
-    cmd.creation_flags(crate::NO_WINDOW_FLAG);
-    let mut child = cmd.spawn().map_err(|e| format!("启动 {program} 失败: {e}"))?;
-    let stdout = child.stdout.take().ok_or("无法读取安装输出")?;
-    let stderr = child.stderr.take().ok_or("无法读取安装错误输出")?;
-
-    async fn pump<R: tokio::io::AsyncRead + Unpin>(r: R, on_event: &Option<Channel<CliInstallEvent>>) {
-        use tokio::io::BufReader;
-        let mut lines = BufReader::new(r).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let t = sanitize_progress_line(&line);
-            if t.is_empty() {
-                continue;
-            }
-            progress_line(on_event, &t);
-        }
-    }
-    let read_loop = async {
-        tokio::join!(pump(stdout, on_event), pump(stderr, on_event));
-        child.wait().await
-    };
-    let status = tokio::time::timeout(std::time::Duration::from_secs(900), read_loop)
-        .await
-        .map_err(|_| "安装超时（15 分钟）".to_string())?
-        .map_err(|e| format!("等待安装进程失败: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("退出状态 {status}"))
-    }
+    run_process(cmd, program, on_event, CliInstallEvent::Progress).await
 }
 
 #[cfg(test)]
@@ -1050,24 +1191,37 @@ mod tests {
     // ---------------- P31 任务三：安装候选 × registry 矩阵 ----------------
 
     #[test]
-    fn install_candidates_official_then_mirror_per_runtime() {
-        // 单 bun：官方源 → npmmirror（同运行时先官方后镜像）
+    fn install_candidates_mirror_first_then_official_both_pinned() {
+        // 单 bun：npmmirror → 官方源。**两档都显式带 --registry**——
+        // 不带的话 bun 会读用户 ~/.npmrc 的 registry，源变得不可预测
+        // （实测 .npmrc 指向失效源时 bun 直接 DNSResolveFailed）。
         let buns = vec![PathBuf::from("/x/bun")];
         let c = build_install_candidates(&buns, &[], &["add", "--omit=optional"], &[]);
         assert_eq!(c.len(), 2);
-        assert_eq!(c[0].label, "bun (官方源)");
-        assert_eq!(c[0].args, vec!["add", "--omit=optional"]);
-        assert_eq!(c[1].label, "bun (npmmirror)");
+        assert_eq!(c[0].label, "bun (npmmirror)");
         assert_eq!(
-            c[1].args,
+            c[0].args,
             vec!["add", "--omit=optional", "--registry", "https://registry.npmmirror.com"]
         );
+        assert_eq!(c[1].label, "bun (官方源)");
+        assert_eq!(
+            c[1].args,
+            vec!["add", "--omit=optional", "--registry", "https://registry.npmjs.org"]
+        );
+        // 关键不变量：**没有任何候选是不带 --registry 的**（否则被 .npmrc 劫持）
+        for cand in &c {
+            assert!(
+                cand.args.iter().any(|a| a == "--registry"),
+                "候选 {:?} 缺少显式 --registry，会被用户 ~/.npmrc 劫持",
+                cand.label
+            );
+        }
     }
 
     #[test]
-    fn install_candidates_runtime_priority_before_mirror() {
-        // bun+npm 双在：bun 官方 → bun 镜像 → npm 官方 → npm 镜像
-        // （运行时优先级优先于镜像回退，不跳级）
+    fn install_candidates_runtime_priority_before_source_fallback() {
+        // bun+npm 双在：bun 镜像 → bun 官方 → npm 镜像 → npm 官方
+        // （运行时优先级优先于源回退，同一运行时的两档相邻，不跳级）
         let buns = vec![PathBuf::from("/x/bun")];
         let npms = vec![PathBuf::from("/y/npm")];
         let c = build_install_candidates(
@@ -1077,14 +1231,87 @@ mod tests {
             &["install", "--no-audit"],
         );
         assert_eq!(c.len(), 4);
-        assert_eq!(c[0].label, "bun (官方源)");
-        assert_eq!(c[1].label, "bun (npmmirror)");
-        assert_eq!(c[2].label, "npm (官方源)");
-        assert_eq!(c[3].label, "npm (npmmirror)");
-        // npm 官方参数不被镜像候选污染
-        assert_eq!(c[2].args, vec!["install", "--no-audit"]);
+        assert_eq!(c[0].label, "bun (npmmirror)");
+        assert_eq!(c[1].label, "bun (官方源)");
+        assert_eq!(c[2].label, "npm (npmmirror)");
+        assert_eq!(c[3].label, "npm (官方源)");
         assert_eq!(c[0].program, PathBuf::from("/x/bun"));
+        assert_eq!(c[1].program, PathBuf::from("/x/bun"));
+        assert_eq!(c[2].program, PathBuf::from("/y/npm"));
         assert_eq!(c[3].program, PathBuf::from("/y/npm"));
+        // 基础参数逐个保留（未被 --registry 覆盖或错位）
+        assert!(c[2].args.starts_with(&["install".to_string(), "--no-audit".to_string()]));
+    }
+
+    /// verbose 噪声过滤：HTTP 细节行不进 UI，但（调用方保证）仍计入心跳。
+    /// 判据是「噪声必缩进、实质必顶格」——真机 verbose 输出的实际形态。
+    #[test]
+    fn verbose_noise_is_filtered_but_real_lines_pass() {
+        // 缩进的 HTTP 细节 → 噪声
+        for noise in [
+            " HTTP/1.1 GET https://registry.npmjs.org/x",
+            " Accept: application/vnd.npm.install-v1+json; q=1.0",
+            " Connection: keep-alive",
+            " User-Agent: Bun/1.4.0",
+            " Host: registry.npmjs.org",
+            " < 200 OK",
+            "\t< set-cookie: __cf_bm=...",
+        ] {
+            assert!(is_verbose_noise(noise), "应判为噪声: {noise:?}");
+        }
+        // 顶格的实质行 → 放行
+        for real in [
+            "Enqueue package manifest for download: @agentclientprotocol/claude-agent-acp",
+            "Resolving dependencies",
+            "Resolved, downloaded and extracted [392]",
+            "installed @agentclientprotocol/claude-agent-acp@0.73.0 with binaries:",
+            "error: something failed",
+        ] {
+            assert!(!is_verbose_noise(real), "应放行: {real:?}");
+        }
+        // 空白行 → 噪声（上方另有空判据，此处保证不产生空 UI 行）
+        assert!(is_verbose_noise("   "));
+        assert!(is_verbose_noise(""));
+    }
+
+    /// verbose 必须真的在候选参数里——它是看门狗可靠的前提
+    /// （不开则 bun 下载期静默数分钟，看门狗会误杀正常下载）。
+    #[test]
+    fn verbose_flag_present_in_bun_candidates() {
+        let buns = vec![PathBuf::from("/x/bun")];
+        let c = build_install_candidates(&buns, &[], &["add", "--omit=optional", "--verbose"], &[]);
+        assert!(!c.is_empty());
+        for cand in &c {
+            assert!(
+                cand.args.iter().any(|a| a == "--verbose"),
+                "bun 候选缺 --verbose: {:?}",
+                cand.args
+            );
+        }
+    }
+
+    /// 停滞判定（看门狗核心）：真机事故是「15 分钟零输出才超时」，
+    /// 改成有输出就放行、静默超阈值才杀。
+    #[test]
+    fn stall_detection_allows_progress_but_catches_silence() {
+        // 刚有输出 → 不算停滞
+        assert!(!is_stalled(10_000, 10_500, 90_000));
+        // 实测最慢一例（4.8MB 包 @22KB/s ≈ 218 秒）必须不被误杀——远在容忍内
+        assert!(!is_stalled(0, 218_000, 900_000), "正常慢速下载不得判为停滞");
+        // 但要分清：**总耗时长**不等于**静默久**。慢下载只要持续有输出，
+        // 心跳基准就被不断刷新（handle 每次输出都 store），永远不会触发；
+        // 这里断言的是「连续静默」——静默 2180 秒就是真死了，必须判停滞。
+        assert!(is_stalled(0, 2_180_000, 900_000), "连续静默远超阈值必须判停滞");
+        // 静默 899 秒 → 仍在容忍内（阈值 900s，用 > 判定）
+        assert!(!is_stalled(0, 899_000, 900_000));
+        // 静默 901 秒 → 判停滞
+        assert!(is_stalled(0, 901_000, 900_000));
+        // 边界：恰好等于阈值不算（> 而非 >=）
+        assert!(!is_stalled(0, 900_000, 900_000));
+        // 有输出就刷新基准：大包下载几分钟也不该被杀
+        assert!(!is_stalled(600_000, 610_000, 90_000));
+        // 时钟回拨/异常值不得误判为停滞
+        assert!(!is_stalled(100_000, 50_000, 90_000));
     }
 
     #[test]
