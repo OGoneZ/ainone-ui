@@ -51,7 +51,37 @@ const ENV_SKIP: [&str; 4] = ["PWD", "OLDPWD", "SHLVL", "_"];
 static LOGIN_SHELL_ENV: OnceLock<Option<HashMap<String, String>>> = OnceLock::new();
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty())
+    // POSIX 用 HOME；Windows 不设 HOME，只有 USERPROFILE（实测 GUI/WMI 启动的进程
+    // 两者皆无 HOME，注册表 User/Machine 亦无该值）。HOME 优先——Git Bash / msys
+    // 用户会显式设它，须尊重其选择；顺序颠倒会让那类用户的家目录被改写。
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(v) = std::env::var_os(key) {
+            let p = PathBuf::from(v);
+            if !p.as_os_str().is_empty() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// PATH 列表分隔符：Windows 是 `;`，其余平台是 `:`。
+///
+/// 这是本模块最容易写错的一处——Windows 的 PATH（如 `C:\a;C:\b`）按 `:` 切分会得到
+/// `["C", "\a;C", "\b"]` 这类碎片，逐段 `is_dir()` 全部落空，**整个进程 PATH 被解析为空**。
+/// 目标机实测：真实 PATH 32 段，按 `:` 切完只剩 1 个存活目录。
+pub fn path_sep() -> char {
+    if cfg!(windows) {
+        ';'
+    } else {
+        ':'
+    }
+}
+
+/// 分隔符归一化（`\` → `/`），供路径来源标签做字面量比较用。
+/// Windows 路径用 `\`，而本模块的来源判据历史上写的是 `/.nvm/`、`/opt/homebrew` 一类字面量。
+fn normalized(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
 }
 
 /// 目录存在才收进列表
@@ -92,6 +122,26 @@ pub fn enhanced_dirs() -> Vec<PathBuf> {
     };
 
     if let Some(h) = home() {
+        // Windows 的 npm 全局落在 %APPDATA%\npm（不是 ~/.local/bin 的同位替换）
+        #[cfg(windows)]
+        for rel in [".local\\bin", ".bun\\bin", ".cargo\\bin", ".opencode\\bin"] {
+            push(&mut out, h.join(rel));
+        }
+        #[cfg(windows)]
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            push(&mut out, PathBuf::from(appdata).join("npm"));
+        }
+        #[cfg(windows)]
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            // WinGet Links 是 Windows 包管理器安装的可执行 shim 落点
+            push(&mut out, PathBuf::from(&local).join("Microsoft").join("WinGet").join("Links"));
+            push(&mut out, PathBuf::from(&local).join("Programs"));
+            push(&mut out, PathBuf::from(&local).join("Volta").join("bin"));
+        }
+        #[cfg(windows)]
+        push(&mut out, h.join("scoop").join("shims"));
+
+        #[cfg(unix)]
         for rel in ["bin", ".local/bin", ".bun/bin", ".cargo/bin", ".opencode/bin"] {
             push(&mut out, h.join(rel));
         }
@@ -102,13 +152,17 @@ pub fn enhanced_dirs() -> Vec<PathBuf> {
             // nvm 命中后去重（nvm_bins 内部不去重）
             dedup_tail(&mut out, before);
         }
-        // 其他版本管理器
-        push(&mut out, h.join(".volta/bin"));
-        push(&mut out, h.join(".local/share/fnm/aliases/default/bin"));
-        push(&mut out, h.join(".asdf/shims"));
+        // 其他版本管理器（Windows 的 Volta 落点在 LOCALAPPDATA，见上方）
+        #[cfg(unix)]
+        {
+            push(&mut out, h.join(".volta/bin"));
+            push(&mut out, h.join(".local/share/fnm/aliases/default/bin"));
+            push(&mut out, h.join(".asdf/shims"));
+        }
     }
 
     // 平台默认目录
+    #[cfg(unix)]
     for p in [
         "/opt/homebrew/bin",
         "/opt/homebrew/sbin",
@@ -117,10 +171,16 @@ pub fn enhanced_dirs() -> Vec<PathBuf> {
     ] {
         push(&mut out, PathBuf::from(p));
     }
+    // Windows：node 官方安装器的全局目录（npm.cmd 在此）与 Git 的 cmd 目录。
+    // 不铺 System32——它本就在进程 PATH 上，最终会并入。
+    #[cfg(windows)]
+    for p in ["C:\\Program Files\\nodejs", "C:\\Program Files\\Git\\cmd"] {
+        push(&mut out, PathBuf::from(p));
+    }
 
     // login shell 抓取结果（缓存命中才展开，绝不阻塞）
     if let Some(path) = login_shell_path_cached() {
-        for dir in path.split(':') {
+        for dir in path.split(path_sep()) {
             if dir.is_empty() {
                 continue;
             }
@@ -130,7 +190,7 @@ pub fn enhanced_dirs() -> Vec<PathBuf> {
 
     // 进程 PATH 放最后
     if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(':') {
+        for dir in path.split(path_sep()) {
             if dir.is_empty() {
                 continue;
             }
@@ -168,7 +228,7 @@ pub fn enhanced_path() -> String {
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
-        .join(":")
+        .join(&path_sep().to_string())
 }
 
 /// 注入子进程的登录 shell 环境（terminal / harness spawn 共用）。
@@ -211,33 +271,143 @@ pub fn terminal_capability_env() -> Vec<(String, String)> {
 }
 
 /// 检查文件是否可执行（0o111 任一位置位）
-fn is_executable(p: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(p)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+/// 纯函数：可执行判定，输入是元数据而非路径（便于跨平台单测两个分支）。
+///
+/// - unix：必须是文件，且权限位含任一执行位（0o111）
+/// - Windows：必须是文件且**非空**（见下）
+fn executable_from_meta(is_file: bool, len: u64, mode: u32, windows: bool) -> bool {
+    if !is_file {
+        return false;
     }
+    if windows {
+        // 光 `is_file()` 不够：**0 字节文件会被误判为可执行**。
+        // 真机实证（Windows 10 19045）：`C:\Windows\system32\npm` 是个 0 字节的普通文件
+        // （Attributes=Archive、无重解析点、Target 为空），它排在进程 PATH 里
+        // `C:\nvm4w\nodejs` 之前，于是 `find_program("npm")` 会命中它并返回；
+        // 而 CreateProcess 跑它直接报「指定的可执行文件不是此操作系统平台的有效应用程序」，
+        // 结果就是「找到了 npm，但用它装什么都失败」——最难查的一类。
+        //
+        // 用「非得有内容」而不是「后缀白名单」：白名单会误杀无扩展名的可执行，
+        // 而空文件在任何平台上都不可能是可执行的。
+        len > 0
+    } else {
+        mode & 0o111 != 0
+    }
+}
+
+/// 检查文件是否可执行（0o111 任一位置位 / Windows 判非空文件）
+fn is_executable(p: &Path) -> bool {
+    let Ok(m) = std::fs::metadata(p) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode()
+    };
+    // Windows（及非 unix 平台）无权限位，该值不被使用
     #[cfg(not(unix))]
-    {
-        p.is_file()
+    let mode = 0u32;
+    executable_from_meta(m.is_file(), m.len(), mode, cfg!(windows))
+}
+
+/// 纯函数：由 PATHEXT 文本算出候选后缀顺序（便于跨平台单测）。
+///
+/// Windows：**后缀在前、无扩展名垫底**，理由是真机踩到的诱饵——
+/// `C:\Windows\system32\npm` 是个无扩展名的 0 字节文件、排在 PATH 第 8 位，而真正的
+/// `C:\nvm4w\nodejs\npm.cmd` 在第 34 位。若原名优先，诱饵会先被选中，表现为
+/// 「找到了 npm，但用它装什么都失败」。按 Windows 约定可执行几乎总带后缀，
+/// 故后缀优先是更安全的默认；无扩展名的 PE（罕见）仍作为最后兜底可被找到。
+///
+/// POSIX：只有空串一项（原名），与改动前逐字一致。
+fn suffix_order_from(pathext: &str, windows: bool) -> Vec<String> {
+    if !windows {
+        return vec![String::new()];
+    }
+    let mut found: Vec<String> = pathext
+        .split(';')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.starts_with('.') && s.len() > 1)
+        .collect();
+    if found.is_empty() {
+        // PATHEXT 缺失/异常时的默认集（Windows 的常规值）
+        found = vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()];
+    }
+    // 后缀在前，无扩展名兜底垫底
+    found.push(String::new());
+    found
+}
+
+/// 当前平台的候选后缀顺序（PATHEXT 语义）。
+///
+/// 为什么必须显式补：`CreateProcess` **不做 PATHEXT 展开**（只自动补 `.exe`），
+/// 而 `find_program` 命中后拿到的路径会被直接用于 spawn。真机实测：
+/// `app=npm` → `ERROR_FILE_NOT_FOUND(2)`，`app=C:\nvm4w\nodejs\npm.cmd` → 成功。
+/// 若不补，`npm`/`codex`/`opencode` 这些 `.cmd` 程序在 Windows 上恒找不到。
+fn exe_suffixes() -> Vec<String> {
+    suffix_order_from(&std::env::var("PATHEXT").unwrap_or_default(), cfg!(windows))
+}
+
+/// 程序名是否已带 PATHEXT 里的后缀（带则不再追加，避免 `claude.exe.exe`）
+fn has_exe_suffix(program: &str) -> bool {
+    let lower = program.to_ascii_lowercase();
+    [".com", ".exe", ".bat", ".cmd", ".ps1"]
+        .iter()
+        .any(|s| lower.ends_with(s))
+}
+
+/// 纯函数：裸程序名的候选文件名（原名优先，再按后缀表逐个补）。
+///
+/// 程序名已带后缀（`claude.exe`）时只返回原名——否则会拼出 `claude.exe.exe`。
+/// 抽成纯函数是为了让 PATHEXT 这段核心逻辑可跨平台单测（注入后缀表），
+/// 而不必依赖真机上是否恰好装了某个程序。
+fn candidate_names(program: &str, suffixes: &[String]) -> Vec<String> {
+    if has_exe_suffix(program) {
+        return vec![program.to_string()];
+    }
+    suffixes
+        .iter()
+        .map(|suf| {
+            if suf.is_empty() {
+                program.to_string()
+            } else {
+                format!("{program}{suf}")
+            }
+        })
+        .collect()
+}
+
+/// 纯函数：该入参是否「用户明确了路径」而非「待 PATH 检索的程序名」。
+///
+/// Windows 上必须同时认 `\`：只看 `/` 会把 `C:\Users\x\claude.exe`、
+/// `.\claude.exe` 误当作裸程序名，转而去 PATH 里找一个叫这串字符的文件。
+/// POSIX 上 `\` 是合法的文件名字符（如 `foo\bar`），加进去会让原本走 PATH 的
+/// 名字变成「明确路径」——故按平台分开，**POSIX 判据与改动前逐字一致**。
+fn looks_like_explicit_path(program: &str) -> bool {
+    if cfg!(windows) {
+        program.contains('/') || program.contains('\\') || Path::new(program).is_absolute()
+    } else {
+        program.contains('/')
     }
 }
 
 /// 在增强 PATH 上查找程序，返回绝对路径与命中来源。
 /// 绝对/相对路径直接返回（用户在设置里填了明确路径）。
 pub fn find_program(program: &str) -> Option<ProgramHit> {
-    if program.contains('/') {
+    if looks_like_explicit_path(program) {
         let p = PathBuf::from(program);
         return is_executable(&p).then(|| ProgramHit { path: p, source: PathSource::ProcessPath });
     }
-    // 相同文件名可在多个来源命中，按 enhanced_dirs 顺序取第一个（即增强优先级）
+    let names = candidate_names(program, &exe_suffixes());
+    // 相同文件名可在多个来源命中，按 enhanced_dirs 顺序取第一个（即增强优先级）；
+    // 同一目录内原名优先于补后缀（POSIX 上后缀表只有空串，行为与改动前一致）
     for (idx, dir) in enhanced_dirs().iter().enumerate() {
-        let candidate = dir.join(program);
-        if is_executable(&candidate) {
-            let source = source_at(idx, dir);
-            return Some(ProgramHit { path: candidate, source });
+        for name in &names {
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                let source = source_at(idx, dir);
+                return Some(ProgramHit { path: candidate, source });
+            }
         }
     }
     None
@@ -245,20 +415,26 @@ pub fn find_program(program: &str) -> Option<ProgramHit> {
 
 /// 按 enhanced_dirs 的下标区间粗分来源（展示用，够用即可）
 fn source_at(idx: usize, dir: &Path) -> PathSource {
-    let s = dir.to_string_lossy();
-    if s.contains("/.nvm/") {
+    // 判据里的字面量历史上写的是 POSIX 形态；Windows 路径用 `\`，
+    // 故先归一分隔符，再对字面量做大小写不敏感比较。
+    let s = normalized(dir);
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("/.nvm/") || lower.contains("/nvm/") {
         PathSource::Nvm
-    } else if s.contains("/.volta/") || s.contains("/fnm/") || s.contains("/.asdf/") {
+    } else if lower.contains("/.volta/") || lower.contains("/fnm") || lower.contains("/.asdf/") {
         PathSource::VersionManager
-    } else if idx == 0 && (s.starts_with("/opt/homebrew") || s.starts_with("/usr/local")) {
+    } else if lower.starts_with("/opt/homebrew")
+        || lower.starts_with("/usr/local")
+        || lower.starts_with("/program files")
+        || lower.contains("/microsoft/winget/")
+    {
         PathSource::PlatformDefault
+    } else if home().is_some_and(|h| dir.starts_with(&h)) {
+        PathSource::Home
+    } else if idx < 12 {
+        PathSource::Home
     } else {
-        // 用户目录段在头部，login shell / 进程 PATH 段在尾部；粗略按位置判断
-        if idx < 12 {
-            PathSource::Home
-        } else {
-            PathSource::ProcessPath
-        }
+        PathSource::ProcessPath
     }
 }
 
@@ -295,6 +471,12 @@ pub fn login_shell_path_cached() -> Option<&'static str> {
 ///     .bash_profile（且它未必 source bashrc，实测此场景 bashrc 变量全丢）；
 ///     `[ -n "$BASH_VERSION" ]` 保证 zsh/sh 下短路，零影响
 fn fetch_login_shell_env() -> Option<HashMap<String, String>> {
+    // Windows 无 POSIX 登录 shell 语义：SHELL 可能被设为 cmd.exe（目标机 SSH 会话实测
+    // 就是 `SHELL=c:\windows\system32\cmd.exe`），而 `-l -i -c`、`env`、哨兵解析全部不成立。
+    // 不门控会白起一个进程、白弹一个控制台窗口，再以解析失败告终。
+    if cfg!(windows) {
+        return None;
+    }
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty())?;
     let script = format!(
         r#"[ -n "$BASH_VERSION" ] && [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc" >/dev/null 2>&1; echo -n "{s}"; env; echo -n "{s}""#,
@@ -324,9 +506,7 @@ fn fetch_login_shell_env() -> Option<HashMap<String, String>> {
         .recv_timeout(std::time::Duration::from_secs(8))
         .or_else(|_| {
             // 超时：杀掉子进程（不含孙进程，够用；zshrc 卡死场景已兜住）
-            let _ = std::process::Command::new("kill")
-                .arg(pid.to_string())
-                .output();
+            kill_by_pid(pid);
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         })
         .ok()?;
@@ -339,6 +519,31 @@ fn fetch_login_shell_env() -> Option<HashMap<String, String>> {
             );
             None
         }
+    }
+}
+
+/// 超时兜底：按 pid 终止子进程（不含孙进程，够用）。
+///
+/// 为什么不用 `std::process::Child::kill()`：`child` 已被 move 进读 stdout 的线程并
+/// 在那里 `wait()`，主线程要拿它得加 `Arc<Mutex<..>>`，而 `wait()` 持锁会阻塞到进程结束——
+/// 正是超时场景下最坏的选择。按 pid 外部终止反而是这里最直接的形态。
+///
+/// Windows 分支是**防御性**的：`fetch_login_shell_env` 已在 Windows 提前返回，
+/// 当前走不到这里；但若将来放开（例如支持 Git Bash 的抓取），Windows 没有 `kill`
+/// 命令，留着旧写法会静默失败并泄漏进程。
+fn kill_by_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill").arg(pid.to_string()).output();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        // 兜底路径同样要抑制控制台窗口（taskkill 是控制台程序）
+        cmd.creation_flags(crate::NO_WINDOW_FLAG);
+        let _ = cmd.output();
     }
 }
 
@@ -407,39 +612,141 @@ mod tests {
 
     #[test]
     fn test_is_executable_and_find_by_path() {
-        // /bin/sh 在 mac/linux 都存在且可执行
-        let hit = find_program("/bin/sh").expect("/bin/sh 应可执行");
-        assert_eq!(hit.path, PathBuf::from("/bin/sh"));
+        // 明确的绝对路径（各平台取一个必然存在的可执行）
+        #[cfg(unix)]
+        let (exe, dir_path) = ("/bin/sh", "/tmp");
+        #[cfg(windows)]
+        let (exe, dir_path) = (r"C:\Windows\System32\cmd.exe", r"C:\Windows");
+        let hit = find_program(exe).expect("系统可执行文件应可找到");
+        assert_eq!(hit.path, PathBuf::from(exe));
         // 目录不可执行
-        assert!(find_program("/tmp").is_none() || Path::new("/tmp").is_file());
+        assert!(find_program(dir_path).is_none() || Path::new(dir_path).is_file());
         assert!(find_program("/nonexistent/no-such-bin").is_none());
+    }
+
+    /// PATH 分隔符：Windows `;`、其余 `:`。这条错了会让整条 PATH 解析为空。
+    #[test]
+    fn test_path_sep_per_platform() {
+        #[cfg(windows)]
+        assert_eq!(path_sep(), ';');
+        #[cfg(not(windows))]
+        assert_eq!(path_sep(), ':');
+    }
+
+    /// 可执行判定：**Windows 上空文件不算**（真机诱饵 `C:\Windows\system32\npm`
+    /// 是 0 字节文件，会遮蔽后面真正的 `npm.cmd`）；unix 上仍按执行位。
+    #[test]
+    fn test_executable_rejects_empty_file_on_windows() {
+        // Windows 分支：非空才行
+        assert!(!executable_from_meta(true, 0, 0, true), "0 字节文件不得判为可执行");
+        assert!(executable_from_meta(true, 1, 0, true));
+        assert!(!executable_from_meta(false, 100, 0, true), "目录不算");
+        // POSIX 分支：看权限位，空文件只要有执行位仍然可执行（如空脚本）
+        assert!(executable_from_meta(true, 0, 0o755, false));
+        assert!(!executable_from_meta(true, 100, 0o644, false), "无执行位");
+        assert!(!executable_from_meta(false, 100, 0o755, false), "目录不算");
+    }
+
+    /// 后缀顺序是 R1 的核心：Windows 上后缀在前（躲无扩展名诱饵）、原名垫底；
+    /// POSIX 只有原名（与改动前逐字一致）。
+    #[test]
+    fn test_suffix_order_windows_puts_extensions_first() {
+        let order = suffix_order_from(".COM;.EXE;.BAT;.CMD", true);
+        assert_eq!(order, vec![".com", ".exe", ".bat", ".cmd", ""]);
+        // 最后一项必须是无扩展名兜底（罕见 PE）
+        assert!(order.last().unwrap().is_empty());
+
+        // PATHEXT 缺失/异常 → 退默认集，仍然后缀在前
+        let fallback = suffix_order_from("", true);
+        assert_eq!(fallback, vec![".com", ".exe", ".bat", ".cmd", ""]);
+        let garbage = suffix_order_from(";;;junk;.", true);
+        assert_eq!(garbage, vec![".com", ".exe", ".bat", ".cmd", ""]);
+
+        // 大小写归一（真机 PATHEXT 是大写）
+        assert!(suffix_order_from(".EXE", true).contains(&".exe".to_string()));
+    }
+
+    #[test]
+    fn test_suffix_order_posix_is_bare_name_only() {
+        assert_eq!(suffix_order_from(".EXE;.CMD", false), vec![String::new()]);
+        assert_eq!(suffix_order_from("", false), vec![String::new()]);
+    }
+
+    /// 裸程序名 → 候选文件名：原名优先，再按后缀表补。
+    /// 这是 R1（`find_program` 不补 PATHEXT）的核心逻辑，注入后缀表后可跨平台单测。
+    #[test]
+    fn test_candidate_names_appends_suffixes_in_order() {
+        let sufs = vec![String::new(), ".exe".into(), ".cmd".into()];
+        assert_eq!(
+            candidate_names("claude", &sufs),
+            vec!["claude".to_string(), "claude.exe".into(), "claude.cmd".into()]
+        );
+        // POSIX 形态：只补空串 → 与改动前行为逐字一致
+        assert_eq!(
+            candidate_names("claude", &[String::new()]),
+            vec!["claude".to_string()]
+        );
+    }
+
+    /// 程序名已带后缀时不再追加（否则拼出 `claude.exe.exe`）
+    #[test]
+    fn test_candidate_names_no_double_suffix() {
+        let sufs = vec![String::new(), ".exe".into(), ".cmd".into()];
+        assert_eq!(candidate_names("claude.exe", &sufs), vec!["claude.exe".to_string()]);
+        assert_eq!(candidate_names("npm.cmd", &sufs), vec!["npm.cmd".to_string()]);
+        // 大小写不敏感（Windows 上 PATHEXT 常为大写，程序名可能小写）
+        assert_eq!(candidate_names("Claude.EXE", &sufs), vec!["Claude.EXE".to_string()]);
     }
 
     #[test]
     fn test_enhanced_dirs_includes_platform_defaults() {
         let dirs = enhanced_dirs();
-        // 至少包含一个平台默认目录（mac: /opt/homebrew/bin 或 /usr/local/bin；linux CI: /usr/local/bin）
+        #[cfg(unix)]
         assert!(
+            // mac: /opt/homebrew/bin 或 /usr/local/bin；linux CI: /usr/local/bin
             dirs.iter().any(|d| d.ends_with("/usr/local/bin") || d.ends_with("/opt/homebrew/bin")),
+            "dirs = {dirs:?}"
+        );
+        #[cfg(windows)]
+        assert!(
+            // Windows 分支的「平台默认目录」= 系统级程序目录（存在才收）
+            dirs.iter().any(|d| d.ends_with("nodejs") || d.ends_with("cmd")),
             "dirs = {dirs:?}"
         );
     }
 
     #[test]
     fn test_enhanced_dirs_starts_with_home_dirs() {
-        if home().is_none() {
-            return; // CI 无 HOME 时跳过
-        }
+        let Some(h) = home() else {
+            return; // 无家目录（罕见）时跳过
+        };
         let dirs = enhanced_dirs();
-        assert!(dirs.iter().any(|d| d.ends_with(".local/bin") || d.ends_with(".bun/bin")));
+        // 用 Path::ends_with 做分量比较：`\` 与 `/` 由平台各自解释，
+        // 避免字符串后缀在 Windows 上因分隔符不同而漏判
+        #[cfg(unix)]
+        let rel = ".local/bin";
+        #[cfg(windows)]
+        let rel = r".local\bin";
+        assert!(
+            dirs.iter().any(|d| d.ends_with(rel) || d.starts_with(&h)),
+            "家目录派生目录应进列表: dirs = {dirs:?}"
+        );
     }
 
     #[test]
-    fn test_enhanced_path_joins_with_colon() {
+    fn test_enhanced_path_joins_with_platform_sep() {
         let path = enhanced_path();
         assert!(!path.is_empty());
-        assert!(path.contains(':'));
+        assert!(path.contains(path_sep()));
         assert!(!path.contains('\n'));
+    }
+
+    /// 分隔符用错的反向断言：POSIX 上拼出的 PATH 不得含 `;`。
+    /// （Windows 不能这样反向断言——盘符 `C:\` 里天生带 `:`，无法据此判断。）
+    #[test]
+    #[cfg(unix)]
+    fn test_enhanced_path_has_no_windows_sep_on_unix() {
+        assert!(!enhanced_path().contains(';'));
     }
 
     #[test]

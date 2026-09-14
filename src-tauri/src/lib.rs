@@ -28,6 +28,22 @@ mod tray;
 mod webview_resilience;
 mod workspaces;
 
+/// Windows：抑制子进程的控制台窗口（`CREATE_NO_WINDOW`）。
+///
+/// 打包版是 GUI 子系统进程（见 main.rs 的 `windows_subsystem`），**没有控制台**。
+/// Win32 语义下，无控制台的进程用 `CreateProcess` 起「控制台子系统」子进程时，
+/// 若不带此标志，Windows 会**为子进程新分配一个控制台 → 弹出一个可见窗口**。
+/// 本仓 `gitmeta.rs` 每次查分支都起一次 `git`，用户感知最强（闪黑框）；
+/// 装桥/装 CLI 的窗口则会挂满整个安装过程（上限 15 分钟）。
+///
+/// 注意范围：`tauri-plugin-shell` 已对 `app.shell().command(..)` 设了同一标志
+/// （其 `process/mod.rs` 的 `#[cfg(windows)] command.creation_flags(CREATE_NO_WINDOW)`），
+/// 故 `agent.rs` 的 harness/桥 spawn **无需**重复设置。
+/// 需要显式设置的是本仓自己用 `std::process::Command` / `tokio::process::Command`
+/// 起进程的地方：connector（装桥/装 CLI）、gitmeta、embedded_runtime、harness_meta。
+#[cfg(windows)]
+pub const NO_WINDOW_FLAG: u32 = 0x0800_0000;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 日志：stdout（dev 终端）+ 日志目录（macOS ~/Library/Logs/com.zhubaoduo.ainone-ui/）
