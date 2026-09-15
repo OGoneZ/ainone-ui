@@ -4,6 +4,7 @@
 // 进程被杀 → 重开只剩用户那条消息，看起来「这轮什么都没发生」（agent 侧上下文
 // 其实完好，harness 自己存了 transcript）。草稿是这一轮唯一的副本，必须补回。
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { StrictMode } from "react";
 import { render, screen, cleanup, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ChatPanel } from "@/chat/ChatPanel";
@@ -135,6 +136,28 @@ describe("P50：中断轮恢复", () => {
 
     expect(await screen.findByText("历史回复")).toBeInTheDocument();
     expect(screen.queryByTestId("turn-interrupted")).not.toBeInTheDocument();
+  });
+
+  // 真机实证的缺陷：dev 下 React.StrictMode 故意双挂载 effect，两条恢复链并发读到
+  // 同一份「尚未落盘」的草稿，各自判定通过、各写一条 → 日志里出现内容逐字节相同的
+  // 中断轮（82d261c6 行1/行2 各 16 个 block，完全一致）。恢复链必须幂等。
+  it("StrictMode 双挂载：恢复链只执行一次，不重复写日志", async () => {
+    mockLogRead.mockResolvedValue(userLine);
+    mockDraftRead.mockResolvedValue(serializeDraft(1, draftBlocks));
+
+    render(
+      <StrictMode>
+        <ChatPanel tabKey="k1" adapter={adapter} resumeSessionId="s-resume" />
+      </StrictMode>,
+    );
+
+    expect(await screen.findByTestId("turn-interrupted")).toBeInTheDocument();
+    await waitFor(() => expect(mockLogAppend).toHaveBeenCalled());
+    // 留出第二次挂载的并发链跑完的时间
+    await new Promise((r) => setTimeout(r, 50));
+    expect(mockLogAppend).toHaveBeenCalledTimes(1);
+    const msgs = useSessionStore.getState().runtime["k1"]?.messages ?? [];
+    expect(msgs.filter((m) => m.role === "assistant")).toHaveLength(1);
   });
 });
 

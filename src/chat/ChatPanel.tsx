@@ -37,7 +37,7 @@ import { logRead, logAppend, logTruncate, logCopy, draftRead, draftWrite, draftC
 import { notifySend } from "@/ipc/notify";
 import { shouldNotify, turnEndBody } from "@/chat/logic/notify";
 import { parseLog, serializeMessages, serializeDraft, parseDraft, recoverInterrupted } from "@/acp/message-log";
-import type { BlockMsg } from "@/acp/message-log";
+import type { BlockMsg, ChatMsg } from "@/acp/message-log";
 import { newTurn, applyEvent, type TurnAccumulator } from "@/acp/turn";
 import { completeCommand } from "../chat/logic/slash";
 import {
@@ -80,6 +80,44 @@ import { toast } from "sonner";
 import "@/chat/chat.css";
 import "@/chat/message/messages.css";
 import "@/chat/composer/composer.css";
+
+// P50：同会话恢复的并发去重。
+// 「读日志 + 读草稿 → 判定中断轮 → 写盘 → 清草稿」不是幂等操作，而 React.StrictMode
+// 在 dev 下**故意双挂载 effect**（mount→unmount→mount），两条链会并发读到同一份
+// 「尚未落盘」的草稿，各自判定通过、各写一条 → 日志里出现内容逐字节相同的中断轮
+// （真机实证：82d261c6 行1/行2 各 16 个 block，完全一致）。
+// 以 sessionId 为键共享同一次恢复；写盘与清草稿都算在同一条链里，完成后释放。
+const recoveryInflight = new Map<string, Promise<ChatMsg[]>>();
+
+/** 恢复会话历史：读日志 + 按需补回中断轮（幂等，同会话并发调用共享同一次执行） */
+function loadResumedSession(sid: string): Promise<ChatMsg[]> {
+  const existing = recoveryInflight.get(sid);
+  if (existing) return existing;
+  const p = (async (): Promise<ChatMsg[]> => {
+    const [raw, draftRaw] = await Promise.all([logRead(sid), draftRead(sid).catch(() => "")]);
+    const msgs = parseLog(raw);
+    const recovered = recoverInterrupted(msgs, parseDraft(draftRaw));
+    if (!recovered) return msgs;
+    logger.warn("session", "recover-interrupted", {
+      sessionId: sid,
+      blocks: recovered.blocks.length,
+      logLines: msgs.length,
+    });
+    try {
+      // 先落盘再清草稿：写失败时草稿是这一轮唯一副本，必须留在盘上等下次再补
+      await logAppend(sid, serializeMessages([recovered]));
+      await draftClear(sid);
+      return [...msgs, recovered];
+    } catch (e) {
+      // 补写失败：不合并进 UI——否则内存比日志多一条，persistedRef 会领先于日志，
+      // 后续消息落盘时永久错位。宁可这次少显示，也不制造无法自愈的错位（Rule 12）
+      logger.error("chat", "中断轮补写日志失败", { sid, error: String(e) });
+      return msgs;
+    }
+  })().finally(() => recoveryInflight.delete(sid));
+  recoveryInflight.set(sid, p);
+  return p;
+}
 
 // 权限决策类型：selected = 用户选了某个 optionId；cancelled = 超时/turn 收口的
 // 协议原生取消（RequestPermissionOutcome 支持 { outcome: "cancelled" }）
@@ -333,41 +371,25 @@ export function ChatPanel({ tabKey, adapter, resumeSessionId, cwd, onFirstPrompt
       })
       .catch(() => {});
     if (resumeSessionId) {
-      // P50：日志 + 草稿合并回填。历史日志只到「上一次 turn 收口」为止；若上一进程
-      // 在 turn 跑一半时被关闭，这一轮已产生的工具调用/正文只在草稿里——按 baseLines
-      // 判定其确实未落盘后补回（打 interrupted 标记），并顺手写进 JSONL（此后日志自身
-      // 就是完整的，草稿文件随即删除）。
-      Promise.all([
-        logRead(resumeSessionId),
-        draftRead(resumeSessionId).catch(() => ""),
-      ])
-        .then(([raw, draftRaw]) => {
-          const msgs = parseLog(raw);
-          const recovered = recoverInterrupted(msgs, parseDraft(draftRaw));
-          const merged = recovered ? [...msgs, recovered] : msgs;
-          if (merged.length > 0) {
-            setMessages(tabKey, merged);
-            persistedRef.current = merged.length;
+      // P50：历史回填走 loadResumedSession（日志 + 中断轮草稿合并，见其定义处注释）。
+      // 注意本 effect 在 StrictMode 下会跑两遍，故合并链必须幂等——由该函数的
+      // 并发去重保证：两条挂载共享同一次「读→判定→写盘」。
+      // alive 判据：首次挂载被 StrictMode 卸载后其结果已无人消费，别去写已丢弃的状态
+      // （不能在这里 return 清理函数——会跳过本 effect 后续的快问/拖拽初始化）
+      let alive = true;
+      loadResumedSession(resumeSessionId)
+        .then((msgs) => {
+          if (!alive) return;
+          if (msgs.length > 0) {
+            setMessages(tabKey, msgs);
+            persistedRef.current = msgs.length;
           } else {
             setHistoryState("log-missing");
           }
-          if (recovered && resumeSessionId) {
-            logger.warn("session", "recover-interrupted", {
-              sessionId: resumeSessionId,
-              blocks: recovered.blocks.length,
-              logLines: msgs.length,
-            });
-            logAppend(resumeSessionId, serializeMessages([recovered]))
-              .then(() => draftClear(resumeSessionId))
-              .catch((e) =>
-                logger.error("chat", "中断轮补写日志失败", {
-                  sid: resumeSessionId,
-                  error: String(e),
-                }),
-              );
-          }
         })
-        .catch(() => setHistoryState("log-missing"));
+        .catch(() => {
+          if (alive) setHistoryState("log-missing");
+        });
     }
     // F-8-7 快问：读配置判定入口是否可用（未配置则禁用）
     quickAskConfigGet()
