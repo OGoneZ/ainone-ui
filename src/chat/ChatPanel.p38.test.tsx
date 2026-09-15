@@ -27,6 +27,10 @@ vi.mock("../ipc/sessions", () => ({
   logAppend: vi.fn().mockResolvedValue(undefined),
   logTruncate: vi.fn().mockResolvedValue(undefined),
   logCopy: vi.fn().mockResolvedValue(undefined),
+  // P50：草稿通道——无草稿（空串）= 常规恢复路径，非本文件关注点
+  draftRead: vi.fn().mockResolvedValue(""),
+  draftWrite: vi.fn().mockResolvedValue(undefined),
+  draftClear: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("../lib/logger", () => ({ logger: { trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 vi.mock("@tanstack/react-virtual", () => ({

@@ -33,10 +33,11 @@ import { useStableCallback } from "@/chat/hooks/useStableCallback";
 import { createFollowBottom } from "@/chat/hooks/followBottom";
 import { ChevronDownIcon } from "@/components/ui/icons";
 import { useQueueStore } from "@/store/queueStore";
-import { logRead, logAppend, logTruncate, logCopy } from "@/ipc/sessions";
+import { logRead, logAppend, logTruncate, logCopy, draftRead, draftWrite, draftClear } from "@/ipc/sessions";
 import { notifySend } from "@/ipc/notify";
 import { shouldNotify, turnEndBody } from "@/chat/logic/notify";
-import { parseLog, serializeMessages } from "@/acp/message-log";
+import { parseLog, serializeMessages, serializeDraft, parseDraft, recoverInterrupted } from "@/acp/message-log";
+import type { BlockMsg } from "@/acp/message-log";
 import { newTurn, applyEvent, type TurnAccumulator } from "@/acp/turn";
 import { completeCommand } from "../chat/logic/slash";
 import {
@@ -85,6 +86,9 @@ import "@/chat/composer/composer.css";
 type PermDecision = { kind: "selected"; optionId: string } | { kind: "cancelled" };
 // P24e：权限请求超时（对标 DeepChat DEFAULT_PERMISSION_TIMEOUT_MS）
 const PERM_TIMEOUT_MS = 60_000;
+// P50：进行中 turn 草稿的落盘间隔——流式提交可达 30fps，草稿是整文件覆盖写，
+// 跟帧率同步会成 IO 风暴。1s 窗口下进程被杀最坏丢最后 1s 的内容。
+const DRAFT_INTERVAL_MS = 1_000;
 
 interface Props {
   tabKey: string;  adapter: AdapterWithStatus;
@@ -209,6 +213,17 @@ export function ChatPanel({ tabKey, adapter, resumeSessionId, cwd, onFirstPrompt
   const turnRef = useRef(newTurn());
   // 已落盘的消息条数（JSONL 日志增量追加的游标）
   const persistedRef = useRef(0);
+  // P50：进行中 turn 的草稿落盘节流窗。渲染提交在 pacer 自持帧下可达 30fps，
+  // 草稿是整文件覆盖写，跟帧率同步会成 IO 风暴；1s 窗口下最坏丢最后 1s 的内容。
+  const lastDraftAtRef = useRef(0);
+  // P50：草稿写入串行链——同一 session 的覆盖写若并发，「后发先至」会把旧快照留在盘上；
+  // 收口清理也挂这条链，保证「清」一定排在所有 pending「写」之后
+  const draftChainRef = useRef<Promise<void>>(Promise.resolve());
+  // P50：轮次代际——收口时自增，作废本轮所有尚未执行的草稿写。
+  // 必要性：收口链里 scheduler.flush() 只是「排帧」（throttle.schedule 末端是一次 rAF），
+  // 帧回调可能晚于 persistNew 才跑；届时 persistedRef 已推进到「assistant 已落盘」，
+  // 写出的草稿 baseLines 恰好等于日志条数 → 下次恢复被误判为中断轮，凭空空一条重复回复。
+  const draftGenRef = useRef(0);
   // 本地日志身份（事实源反转的最小落地）：与 harness sessionId 解绑。
   // 恢复链降级（load 失败 → new）会换 harness sessionId，但日志文件必须
   // 挂在原会话身份上，否则旧日志断链、新消息写进孤儿文件。初值 = 恢复侧栏
@@ -318,14 +333,38 @@ export function ChatPanel({ tabKey, adapter, resumeSessionId, cwd, onFirstPrompt
       })
       .catch(() => {});
     if (resumeSessionId) {
-      logRead(resumeSessionId)
-        .then((raw) => {
+      // P50：日志 + 草稿合并回填。历史日志只到「上一次 turn 收口」为止；若上一进程
+      // 在 turn 跑一半时被关闭，这一轮已产生的工具调用/正文只在草稿里——按 baseLines
+      // 判定其确实未落盘后补回（打 interrupted 标记），并顺手写进 JSONL（此后日志自身
+      // 就是完整的，草稿文件随即删除）。
+      Promise.all([
+        logRead(resumeSessionId),
+        draftRead(resumeSessionId).catch(() => ""),
+      ])
+        .then(([raw, draftRaw]) => {
           const msgs = parseLog(raw);
-          if (msgs.length > 0) {
-            setMessages(tabKey, msgs);
-            persistedRef.current = msgs.length;
+          const recovered = recoverInterrupted(msgs, parseDraft(draftRaw));
+          const merged = recovered ? [...msgs, recovered] : msgs;
+          if (merged.length > 0) {
+            setMessages(tabKey, merged);
+            persistedRef.current = merged.length;
           } else {
             setHistoryState("log-missing");
+          }
+          if (recovered && resumeSessionId) {
+            logger.warn("session", "recover-interrupted", {
+              sessionId: resumeSessionId,
+              blocks: recovered.blocks.length,
+              logLines: msgs.length,
+            });
+            logAppend(resumeSessionId, serializeMessages([recovered]))
+              .then(() => draftClear(resumeSessionId))
+              .catch((e) =>
+                logger.error("chat", "中断轮补写日志失败", {
+                  sid: resumeSessionId,
+                  error: String(e),
+                }),
+              );
           }
         })
         .catch(() => setHistoryState("log-missing"));
@@ -835,6 +874,8 @@ export function ChatPanel({ tabKey, adapter, resumeSessionId, cwd, onFirstPrompt
     if (sid) {
       try {
         await logTruncate(sid, keepCount);
+        // P50：截断后草稿里的 baseLines 已失效（若被恢复会按新条数误判补回），清掉
+        draftChainRef.current = draftChainRef.current.then(() => draftClear(sid)).catch(() => {});
       } catch (e) {
         logger.error("chat", "log-truncate 失败", { sid, keepLines: keepCount, error: String(e) });
         toast.error("日志截断失败，恢复会话时可能看到旧历史");
@@ -1091,6 +1132,13 @@ export function ChatPanel({ tabKey, adapter, resumeSessionId, cwd, onFirstPrompt
     // P30：lastEventAt 同步落定——首事件前静默时长以 prompt 发出时刻起算
     patch(tabKey, { busy: true, turnStartedAt: Date.now(), lastEventAt: Date.now(), turnEndedAt: undefined });
     turnRef.current = newTurn();
+    // P50：复位草稿节流窗——上一轮的时间戳若不重置，本轮首个内容事件会被
+    // 窗口吞掉，这一轮的开头就永远进不了草稿
+    lastDraftAtRef.current = 0;
+    // P50：本轮代际。收口链（clearDraft）自增此值，作废本轮所有滞后/排队的草稿写；
+    // 下轮 runPrompt 再自增一次，使「落盘失败未清成」的旧草稿也不会被下轮误覆盖
+    draftGenRef.current += 1;
+    const draftGen = draftGenRef.current;
     // P31 流式提交节流：applyEvent 仍逐条累积到 turnRef（不丢事件），但
     // 「累积结果 → store」按渲染帧合并提交。实测 8 条/s 的 update 频率 ×
     // 每条全量重渲染是 WebView 满载主因（2026-09-08 事故），节流后每帧
@@ -1116,6 +1164,10 @@ export function ChatPanel({ tabKey, adapter, resumeSessionId, cwd, onFirstPrompt
       if (turnRef.current.blocks.length > 0) {
         const revealed = overlayRevealedText(turnRef.current.blocks, pacer.revealedText());
         useSessionStore.getState().updateLastAssistant(tabKey, () => revealed);
+        // P50：草稿落盘——用「累积全量 blocks」（不是揭示快照）：进程若在此刻
+        // 被杀，用户回来该看到的是 agent 实际做完的事，而非被动画节奏截断的前缀。
+        // 节流后每帧最多一次整文件覆盖写（与渲染提交同频），开销可控。
+        writeDraft(turnRef.current.blocks, draftGen);
       }
       if (lastEventAtPending !== undefined) {
         useSessionStore.getState().patch(tabKey, { lastEventAt: lastEventAtPending });
@@ -1356,20 +1408,64 @@ export function ChatPanel({ tabKey, adapter, resumeSessionId, cwd, onFirstPrompt
     runRef.current = { promise: p };
   }
 
-  // —— 落盘：turn 结束一次性追加增量 ——
+  // —— P50：进行中 turn 的草稿落盘 ——
+  // 背景：JSONL 只在 turn 收口时追加，流式中 agent 已做的工具调用/正文只活在内存。
+  // turn 跑一半时进程被关闭 → 重开只剩用户那条消息，看起来「这轮什么都没发生」
+  // （agent 侧上下文其实完好——harness 自己存了 transcript）。
+  // 这里按 1s 窗口把累积 blocks 整条覆盖写到 sessions/<sid>.draft.json；
+  // 恢复侧按 baseLines 判定补回（见 message-log.recoverInterrupted）。
+  function writeDraft(blocks: BlockMsg[], gen: number) {
+    if (gen !== draftGenRef.current) return; // 本轮已收口：滞后帧不得再写（见 draftGenRef 注释）
+    const now = Date.now();
+    if (now - lastDraftAtRef.current < DRAFT_INTERVAL_MS) return;
+    const sid = logSidRef.current ?? sessionRef.current?.sessionId;
+    if (!sid) return;
+    lastDraftAtRef.current = now;
+    // baseLines = 此刻日志里的消息条数（persistUserMessage 已推进游标，故正好是
+    // 「这条 assistant 若落盘会排在第几行」）。恢复侧条数对不上就不补——防重复。
+    const content = serializeDraft(persistedRef.current, blocks);
+    draftChainRef.current = draftChainRef.current
+      .then(() => {
+        if (gen !== draftGenRef.current) return; // 排队期间已收口 → 放弃
+        return draftWrite(sid, content);
+      })
+      .catch((e) => {
+        // 草稿是增强能力：写失败不影响会话主链路，但必须留痕（Rule 12）
+        logger.warn("chat", "草稿落盘失败", { sid, error: String(e) });
+      });
+  }
+
+  /** 清草稿并复位节流窗（挂在本会话的串行链尾，保证排在所有 pending 写之后） */
+  function clearDraft(sid: string) {
+    draftGenRef.current += 1; // 作废尚未执行的草稿写
+    lastDraftAtRef.current = 0;
+    draftChainRef.current = draftChainRef.current
+      .then(() => draftClear(sid))
+      .catch((e) => logger.warn("chat", "草稿清理失败", { sid, error: String(e) }));
+  }
+
+  // —— 落盘：turn 结束一次性追加 ——
   function persistNew() {
     // 日志身份走 logSidRef（与 harness sessionId 解绑，见 ref 定义处注释）
     const sid = logSidRef.current ?? sessionRef.current?.sessionId;
     if (!sid) return;
     const msgs = useSessionStore.getState().runtime[tabKey]?.messages ?? [];
     const count = persistedRef.current;
-    if (msgs.length <= count) return;
+    if (msgs.length <= count) {
+      // 无新消息（零事件 turn）也要清：本轮可能已写过草稿，留着等下次恢复
+      // 会被 baseLines 判定丢弃，但盘上白占一份残留
+      clearDraft(sid);
+      return;
+    }
     const lines = serializeMessages(msgs.slice(count));
     persistedRef.current = msgs.length;
-    logAppend(sid, lines).catch((e) => {
-      // P24f：失败不再静默——日志是唯一事实源，写失败必须留痕
-      logger.error("chat", "logAppend 失败", { sid, lines: lines.length, error: String(e) });
-    });
+    // P50：落盘成功才清草稿——写失败时草稿是这一轮唯一的副本，必须留在盘上
+    logAppend(sid, lines)
+      .then(() => clearDraft(sid))
+      .catch((e) => {
+        // P24f：失败不再静默——日志是唯一事实源，写失败必须留痕
+        logger.error("chat", "logAppend 失败", { sid, lines: lines.length, error: String(e) });
+      });
   }
 
   // —— P24f（洞 A）：user 消息即时落盘（turn 开始时调用）——

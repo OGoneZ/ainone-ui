@@ -208,6 +208,25 @@ export const MessageLine = memo(function MessageLine({
         ) : !(busy && isLast) && msg.role === "assistant" && msg.turnMs !== undefined ? (
           <TurnElapsedTurnEnded turnMs={msg.turnMs} rateTokPerS={msg.rateTokPerS} />
         ) : null}
+        {/* P50：中断轮提示——这条 assistant 消息由上一进程「进行中的 turn 草稿」补回，
+            即那一轮在跑完之前进程被关闭。已产生的工具调用/正文照常渲染（它们真实
+            发生过，agent 侧上下文也在），但不能让它看起来像一条正常收口的回复。 */}
+        {msg.role === "assistant" && msg.interrupted === true && (
+          <div
+            className="turn-elapsed"
+            data-testid="turn-interrupted"
+            style={{
+              fontSize: "12px",
+              color: "var(--warning)",
+              marginTop: "4px",
+              display: "flex",
+              alignItems: "center",
+              gap: 4,
+            }}
+          >
+            ⚠️ 本轮未跑完（会话中断），以上为中断前已产生的部分
+          </div>
+        )}
         {/* hover 浮现操作行（F-8-5 分叉 + F-7-4 复制；F-15-4 icon-only 小圆钮） */}
         <div className="mt-1 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
           {onFork && (

@@ -64,3 +64,22 @@ export async function logTruncate(sessionId: string, keepLines: number): Promise
 export async function logCopy(fromSessionId: string, toSessionId: string): Promise<void> {
   await invoke("log_copy", { fromSessionId, toSessionId });
 }
+
+// —— P50 进行中 turn 的草稿（旁路文件，非 JSONL）——
+// 流式期间整条覆盖写「进行中的 assistant 消息」；turn 收口落盘后清除。
+// 恢复会话时读回，按 baseLines 判定是否为「未收口的中断轮」并补回 UI。
+
+/** 读回草稿文本（不存在 / 无草稿 → 空串） */
+export async function draftRead(sessionId: string): Promise<string> {
+  return invoke<string>("draft_read", { sessionId });
+}
+
+/** 覆盖写草稿（单行 JSON；写侧先落临时文件再 rename，不会留半截内容） */
+export async function draftWrite(sessionId: string, content: string): Promise<void> {
+  await invoke("draft_write", { sessionId, content });
+}
+
+/** 删除草稿（turn 收口 / 消息回溯截断后调用；幂等） */
+export async function draftClear(sessionId: string): Promise<void> {
+  await invoke("draft_clear", { sessionId });
+}

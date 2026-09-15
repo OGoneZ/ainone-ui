@@ -39,17 +39,24 @@ export type BlockMsg =
 
 export type ChatMsg =
   | { role: "user"; text: string }
-  | {
-      role: "assistant";
-      blocks: BlockMsg[];
-      /** P38：turn 总耗时（墙钟毫秒，起点→终点）。turn 收口（含用户取消）写入并随
-       *  JSONL 持久化——历史会话重开也能显示冻结总耗时。异常路径（进程死亡/出错）
-       *  不写。旧日志缺省 → 不显示。 */
-      turnMs?: number;
-      /** P38：turn 平均输出速率（tok/s，rate.finalize 冻结值）。纯 tool turn（无文本
-       *  输出）不写。旧日志缺省 → 不显示徽标。 */
-      rateTokPerS?: number;
-    };
+  | AssistantMsg;
+
+/** assistant 消息（= 一个 turn）：blocks 顺序渲染，见文件头消息模型说明 */
+export type AssistantMsg = {
+  role: "assistant";
+  blocks: BlockMsg[];
+  /** P38：turn 总耗时（墙钟毫秒，起点→终点）。turn 收口（含用户取消）写入并随
+   *  JSONL 持久化——历史会话重开也能显示冻结总耗时。异常路径（进程死亡/出错）
+   *  不写。旧日志缺省 → 不显示。 */
+  turnMs?: number;
+  /** P38：turn 平均输出速率（tok/s，rate.finalize 冻结值）。纯 tool turn（无文本
+   *  输出）不写。旧日志缺省 → 不显示徽标。 */
+  rateTokPerS?: number;
+  /** P50：中断恢复标记——这条 assistant 消息由「进行中 turn 的草稿」补回，
+   *  即上一进程在这一轮跑完之前被关闭（正常收口 / 用户取消 / 报错都不置位）。
+   *  渲染层据此提示「已做过的部分在此」，避免看起来像正常回复。旧日志缺省。 */
+  interrupted?: boolean;
+};
 
 export interface LogStore {
   /** 读回当前日志全量文本（可能为空串） */
@@ -93,7 +100,9 @@ function isChatMsg(o: unknown): o is ChatMsg {
       m.blocks.every(isBlock) &&
       // P38：turn 元数据可选 number——坏类型（如字符串）拒收整条，与 ms/startTs 同策略
       (m.turnMs === undefined || typeof m.turnMs === "number") &&
-      (m.rateTokPerS === undefined || typeof m.rateTokPerS === "number")
+      (m.rateTokPerS === undefined || typeof m.rateTokPerS === "number") &&
+      // P50：中断标记可选 boolean（同策略）
+      (m.interrupted === undefined || typeof m.interrupted === "boolean")
     );
   }
   return false;
@@ -126,6 +135,61 @@ export function parseLog(raw: string): ChatMsg[] {
     .split("\n")
     .map(parseLine)
     .filter((m): m is ChatMsg => m !== null);
+}
+
+// —— P50：进行中 turn 的草稿（旁路文件，非 JSONL）——
+//
+// 问题：JSONL 只在 turn 收口时追加（persistNew），流式期间 agent 已产生的工具调用/
+// 正文只活在内存里。turn 跑一半时进程被关闭 → 日志停在用户那条消息，「这轮做过什么」
+// 全部丢失（agent 侧上下文仍完好，因为 harness 自己存了 transcript）。
+//
+// 方案：流式期间按节流把「已累积的 blocks」整条覆盖写到 sessions/<sid>.draft.json。
+// 不写进 JSONL 是因为 JSONL 是「一行一条消息」的追加日志，同一条消息反复改写会撑爆
+// 文件且破坏行语义；草稿是「当前这一条还不够格落盘」的临时态，天然适合整文件覆盖写。
+//
+// 恢复判定靠 baseLines：写草稿时日志里已有的消息条数。
+//   - 恢复时日志条数 == baseLines → 这条 assistant 消息从未落盘 → 用它补回（打 interrupted 标记）
+//   - 恢复时日志条数 != baseLines → 该轮已正常收口（或日志被截断）→ 草稿是残留，丢弃
+
+export interface TurnDraft {
+  /** 写草稿时日志中已有的消息条数（persistedRef 的值） */
+  baseLines: number;
+  /** 进行中的 assistant 消息（blocks 为当前累积快照） */
+  msg: AssistantMsg;
+}
+
+/** 序列化草稿（单行 JSON，整体覆盖写） */
+export function serializeDraft(baseLines: number, blocks: BlockMsg[]): string {
+  return JSON.stringify({ baseLines, msg: { role: "assistant", blocks } } satisfies TurnDraft);
+}
+
+/** 解析草稿；空串 / 损坏 / 形状不合法 → null（降级为「无草稿」，不影响正常回放） */
+export function parseDraft(raw: string): TurnDraft | null {
+  const t = raw.trim();
+  if (!t) return null;
+  try {
+    const o = JSON.parse(t) as Record<string, unknown>;
+    if (typeof o.baseLines !== "number" || !Number.isInteger(o.baseLines) || o.baseLines < 0) {
+      return null;
+    }
+    if (!isChatMsg(o.msg) || o.msg.role !== "assistant") return null;
+    return { baseLines: o.baseLines, msg: o.msg };
+  } catch {
+    return null;
+  }
+}
+
+/** 草稿合并：返回「应补回日志的中断消息」，不需要补回则 null。
+ *  `logMsgs` = 已解析的日志消息（不含草稿）。
+ *  条件全部满足才补：草稿存在、条数对齐（该轮确实没落过盘）、有内容可展示。 */
+export function recoverInterrupted(
+  logMsgs: ChatMsg[],
+  draft: TurnDraft | null,
+): AssistantMsg | null {
+  if (!draft) return null;
+  if (draft.baseLines !== logMsgs.length) return null; // 该轮已收口 / 日志被截断 → 残留
+  if (draft.msg.role !== "assistant" || draft.msg.blocks.length === 0) return null;
+  return { ...draft.msg, interrupted: true };
 }
 
 // —— turn 内 block 追加（流式增量 → block 合并）——

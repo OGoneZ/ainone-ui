@@ -2,6 +2,9 @@ import { describe, it, expect, beforeEach } from "vitest";
 import {
   serializeMessage,
   serializeMessages,
+  serializeDraft,
+  parseDraft,
+  recoverInterrupted,
   parseLine,
   parseLog,
   appendText,
@@ -236,5 +239,61 @@ describe("turn 内 block 追加 / 合并", () => {
     expect((kept[0] as { rawOutput?: unknown }).rawOutput).toBeUndefined();
     const overridden = updateTool(b, "a", "completed", [], undefined, { rawOutput: ompOutput });
     expect((overridden[0] as { rawOutput?: unknown }).rawOutput).toEqual(ompOutput);
+  });
+});
+
+// P50：进行中 turn 的草稿——进程在 turn 跑一半时被关闭，这一轮的 blocks
+// 从未进 JSONL（日志只在收口时追加）。草稿是它唯一的副本；恢复时必须补回，
+// 且只在「确实没落过盘」时补（否则会凭空多出一条重复的 assistant 消息）。
+describe("P50：进行中 turn 的草稿", () => {
+  const blocks: BlockMsg[] = [
+    { kind: "thought", text: "先看看目录" },
+    { kind: "tool", toolCallId: "t1", title: "bash", status: "completed", content: [] },
+  ];
+  const userLine = JSON.stringify({ role: "user", text: "帮我看看项目" });
+
+  it("序列化 → 解析往返：baseLines 与 blocks 无损", () => {
+    const draft = parseDraft(serializeDraft(1, blocks));
+    expect(draft).not.toBeNull();
+    expect(draft!.baseLines).toBe(1);
+    expect(draft!.msg.role).toBe("assistant");
+    expect(draft!.msg.blocks).toEqual(blocks);
+  });
+
+  it("空串 / 损坏 JSON / 形状不合法 → null（降级为无草稿，不影响正常回放）", () => {
+    expect(parseDraft("")).toBeNull();
+    expect(parseDraft("{ 不是 JSON")).toBeNull();
+    expect(parseDraft(JSON.stringify({ baseLines: -1, msg: { role: "assistant", blocks: [] } }))).toBeNull();
+    expect(parseDraft(JSON.stringify({ baseLines: 1.5, msg: { role: "assistant", blocks: [] } }))).toBeNull();
+    // msg 是 user（不该出现在草稿里）→ 拒收
+    expect(parseDraft(JSON.stringify({ baseLines: 0, msg: { role: "user", text: "x" } }))).toBeNull();
+  });
+
+  it("条数对齐 → 补回并打 interrupted 标记", () => {
+    const log = parseLog(userLine);
+    const out = recoverInterrupted(log, parseDraft(serializeDraft(1, blocks)));
+    expect(out).not.toBeNull();
+    expect(out!.interrupted).toBe(true);
+    expect(out!.blocks).toEqual(blocks);
+  });
+
+  it("条数不对齐 → 不补（该轮已收口 / 日志被截断，草稿是残留）", () => {
+    const log = parseLog(userLine + "\n" + JSON.stringify({ role: "assistant", blocks: [] }));
+    expect(recoverInterrupted(log, parseDraft(serializeDraft(1, blocks)))).toBeNull();
+  });
+
+  it("无草稿 / 空 blocks → 不补", () => {
+    const log = parseLog(userLine);
+    expect(recoverInterrupted(log, null)).toBeNull();
+    expect(recoverInterrupted(log, parseDraft(serializeDraft(1, [])))).toBeNull();
+  });
+
+  it("补回的日志行往返无损：interrupted 与 blocks 随 JSONL 持久化", () => {
+    const log = parseLog(userLine);
+    const recovered = recoverInterrupted(log, parseDraft(serializeDraft(1, blocks)))!;
+    const roundTrip = parseLine(serializeMessage(recovered));
+    expect(roundTrip).toEqual(recovered);
+    // 坏类型（字符串）拒收整条，与 turnMs/rateTokPerS 同策略
+    expect(parseLine(JSON.stringify({ role: "assistant", blocks: [], interrupted: "yes" }))).toBeNull();
   });
 });

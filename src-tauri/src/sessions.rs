@@ -285,6 +285,54 @@ pub fn log_copy(app: tauri::AppHandle, from_session_id: String, to_session_id: S
     Ok(())
 }
 
+// —— P50 进行中 turn 的草稿（旁路文件）——
+// 场景：turn 跑一半时进程被关闭 → JSONL 只在收口时追加，这一轮的 blocks 从未落盘，
+// 重开只剩用户那条消息。草稿把「进行中的 assistant 消息」按节流整条覆盖写到
+// appDataDir/sessions/<sessionId>.draft.json，恢复时由前端按 baseLines 判定补回。
+//
+// 与 JSONL 的分工：JSONL 是「一行一条消息」的追加日志（写入即终态）；草稿是
+// 同一条消息的反复覆盖快照（写入即被下一次覆盖）。两者生命周期不同，故分文件。
+
+fn draft_path(app: &tauri::AppHandle, session_id: &str) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("解析数据目录失败: {e}"))?;
+    let sub = dir.join("sessions");
+    std::fs::create_dir_all(&sub).map_err(|e| format!("创建日志目录失败: {e}"))?;
+    Ok(sub.join(format!("{session_id}.draft.json")))
+}
+
+/// 读回草稿文本；文件不存在返回空串。
+#[tauri::command]
+pub fn draft_read(app: tauri::AppHandle, session_id: String) -> Result<String, String> {
+    let path = draft_path(&app, &session_id)?;
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("读取草稿失败: {e}"))
+}
+
+/// 覆盖写草稿（先写临时文件再 rename：进程在写一半时被杀不会留下半截 JSON，
+/// 恢复侧要么读到上一版完整草稿、要么读到新的一版，不会读到损坏内容）。
+#[tauri::command]
+pub fn draft_write(app: tauri::AppHandle, session_id: String, content: String) -> Result<(), String> {
+    let path = draft_path(&app, &session_id)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, content).map_err(|e| format!("写入草稿失败: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("提交草稿失败: {e}"))
+}
+
+/// 删除草稿（turn 收口落盘 / 消息回溯截断后调用）；文件不存在视为成功（幂等）。
+#[tauri::command]
+pub fn draft_clear(app: tauri::AppHandle, session_id: String) -> Result<(), String> {
+    let path = draft_path(&app, &session_id)?;
+    if !path.exists() {
+        return Ok(());
+    }
+    std::fs::remove_file(&path).map_err(|e| format!("删除草稿失败: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::match_workspace;
