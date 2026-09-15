@@ -462,6 +462,26 @@ function permHandlers(mode: unknown) {
   };
 }
 
+/**
+ * 等同 findByTestId，但等到「读回显落定」再返回——断言 data-state 必须用它。
+ *
+ * WHY（2026-09-15 实测，单文件 30 轮复现 1 次）：开关元素在**第一次 commit**
+ * 就以占位态入 DOM——effect 先写 `permBypass: null`（见 SettingsModal 的
+ * 「permission_mode_read(...).then(...)」），此时 `data-disabled` + `unchecked`；
+ * 真正的档位要等 permission_mode_read 落定后的**第二次 commit** 才写进去。
+ * `findByTestId` 的契约只是「元素存在」，会在占位态就 resolve；而两次 commit
+ * 的调度都在微任务队列里，谁先谁后不由测试控制 → 断言偶发拿到占位态。
+ * 等 `data-disabled` 消失即等价于「读已落定」，断言不再看运气。
+ *
+ * 注意：读失败（reject）的用例**不要**用本函数——那条路径 permBypass 恒为 null，
+ * 开关会一直禁用，等下去只会超时；那种用例直接断言 data-disabled 即可（无竞态）。
+ */
+async function findSettledPermSwitch(id: string): Promise<HTMLElement> {
+  const el = await screen.findByTestId(`perm-switch-${id}`);
+  await waitFor(() => expect(el).not.toHaveAttribute("data-disabled"));
+  return el;
+}
+
 describe("P30 权限模式开关", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -471,7 +491,7 @@ describe("P30 权限模式开关", () => {
   it("claude-code 卡片渲染开关；settings 已是 auto → 开关为关", async () => {
     mockTauriIpc({ handlers: permHandlers(false) });
     render(<SettingsModal open={true} onClose={() => {}} onSaved={() => {}} theme="auto" onThemeChange={() => {}} />);
-    const sw = await screen.findByTestId("perm-switch-claude-code");
+    const sw = await findSettledPermSwitch("claude-code");
     expect(sw).toHaveAttribute("data-state", "unchecked");
     expect(screen.getByText(/defaultMode=auto/)).toBeInTheDocument();
   });
@@ -479,14 +499,14 @@ describe("P30 权限模式开关", () => {
   it("未配置 defaultMode（null）→ 开关默认为开（bypass）", async () => {
     mockTauriIpc({ handlers: permHandlers(null) });
     render(<SettingsModal open={true} onClose={() => {}} onSaved={() => {}} theme="auto" onThemeChange={() => {}} />);
-    const sw = await screen.findByTestId("perm-switch-claude-code");
+    const sw = await findSettledPermSwitch("claude-code");
     expect(sw).toHaveAttribute("data-state", "checked");
   });
 
   it("切换开 → permission_mode_save(bypassPermissions)；切回关 → save(auto)", async () => {
     const calls = mockTauriIpc({ handlers: permHandlers(false) });
     render(<SettingsModal open={true} onClose={() => {}} onSaved={() => {}} theme="auto" onThemeChange={() => {}} />);
-    const sw = await screen.findByTestId("perm-switch-claude-code");
+    const sw = await findSettledPermSwitch("claude-code");
     expect(sw).toHaveAttribute("data-state", "unchecked");
     // 关 → 开：写 bypassPermissions
     await userEvent.setup().click(sw);
@@ -554,15 +574,15 @@ describe("P36 权限开关四家扩展", () => {
     });
     render(<SettingsModal open={true} onClose={() => {}} onSaved={() => {}} theme="auto" onThemeChange={() => {}} />);
     // omp：读到 true → 开（yolo 文案）
-    const omp = await screen.findByTestId("perm-switch-omp");
+    const omp = await findSettledPermSwitch("omp");
     expect(omp).toHaveAttribute("data-state", "checked");
     expect(screen.getByText(/approvalMode=yolo/)).toBeInTheDocument();
     // codex：读到 false → 关（默认审批模式文案）
-    const codex = await screen.findByTestId("perm-switch-codex");
+    const codex = await findSettledPermSwitch("codex");
     expect(codex).toHaveAttribute("data-state", "unchecked");
     expect(screen.getByText(/默认审批模式/)).toBeInTheDocument();
     // opencode：未配置(null) → 开（默认放行）
-    const oc = await screen.findByTestId("perm-switch-opencode");
+    const oc = await findSettledPermSwitch("opencode");
     expect(oc).toHaveAttribute("data-state", "checked");
     // pi：不支持态文案，无开关
     expect(screen.queryByTestId("perm-switch-pi")).not.toBeInTheDocument();
@@ -574,7 +594,7 @@ describe("P36 权限开关四家扩展", () => {
       handlers: perm4Handlers({ omp: false }),
     });
     render(<SettingsModal open={true} onClose={() => {}} onSaved={() => {}} theme="auto" onThemeChange={() => {}} />);
-    const omp = await screen.findByTestId("perm-switch-omp");
+    const omp = await findSettledPermSwitch("omp");
     expect(omp).toHaveAttribute("data-state", "unchecked");
     await userEvent.setup().click(omp);
     expect(calls.find((c) => c.cmd === "permission_mode_save")?.args.adapterId).toBe("omp");
@@ -587,7 +607,7 @@ describe("P36 权限开关四家扩展", () => {
       handlers: perm4Handlers({ codex: false }),
     });
     render(<SettingsModal open={true} onClose={() => {}} onSaved={() => {}} theme="auto" onThemeChange={() => {}} />);
-    const codex = await screen.findByTestId("perm-switch-codex");
+    const codex = await findSettledPermSwitch("codex");
     await userEvent.setup().click(codex);
     expect(calls.find((c) => c.cmd === "permission_mode_save")?.args.adapterId).toBe("codex");
     expect(await screen.findByText(/已写入/)).toBeInTheDocument();
