@@ -25,7 +25,7 @@ const adapter: AdapterWithStatus = {
   logo: "#7c3aed",
   available: true,
   state: "ready",
-  bridge: null, cli: null, auth: { state: "none", detail: "" },
+  bridge: null, cli: null, auth: { state: "none", detail: "" }, cliVersion: null, contextWindowUnsupported: null,
   resolvedPath: null,
   source: null,
 };

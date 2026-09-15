@@ -329,13 +329,74 @@ pub struct AdapterStatus {
     pub cli: Option<CliInstallInfo>,
     /// P29：认证态（订阅登录 / API 配置 / 未配置）
     pub auth: AuthInfo,
+    /// P48：harness 本体 CLI 的版本号（取不到为 None）。目前仅 claude-code 会探。
+    pub cli_version: Option<String>,
+    /// P48：CLI 版本过低导致上下文窗口覆盖不生效。
+    /// None = 不适用（非 claude-code）/ 版本未知；Some(false) = 版本够新。
+    pub context_window_unsupported: Option<bool>,
+}
+
+/// P48：取 harness 本体 CLI 版本号（`<cli> --version` → 解析首行版本串）。
+///
+/// 为什么要探针自带后缀回退：Windows 上 `find_program` 的裸名优先会命中 npm 装的
+/// MSYS sh 脚本，`CreateProcess` 拒绝执行（真机实测「不是有效的应用程序」）；
+/// 同目录的 `.cmd` 才是可执行形态。详见 `connector::probe_candidates`。
+///
+/// 同步跑子进程（`runtime_version` 无超时），故调用方必须放在 `spawn_blocking` 里
+/// ——照 `runtime_diagnostics_cmd` 先例；最坏情况占住一个阻塞线程，不卡主线程。
+fn probe_cli_version(cli_program: &str, windows: bool) -> Option<String> {
+    let hit = crate::env_path::find_program(cli_program)?;
+    for path in crate::connector::probe_candidates(&hit.path, windows) {
+        if let Some(raw) = crate::embedded_runtime::runtime_version(&path) {
+            if let Some(nums) = crate::connector::parse_version_numbers(&raw) {
+                return Some(
+                    nums.iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join("."),
+                );
+            }
+        }
+    }
+    None
+}
+
+/// P48：上下文窗口守卫的纯逻辑投影。
+///
+/// 仅 claude-code 适用（其余 harness 无此变量，返回 None = 不适用，UI 即不渲染）。
+/// 版本测不出来时也返回 None——宁可沉默，也不拿未知版本去标红。
+fn context_window_guard(program: &str, cli_version: Option<&str>) -> Option<bool> {
+    if program != "claude-agent-acp" {
+        return None;
+    }
+    let got = crate::connector::parse_version_numbers(cli_version?)?;
+    let min = crate::connector::parse_version_numbers(
+        crate::harness_config::MIN_CLAUDE_CONTEXT_TOKENS_VERSION,
+    )?;
+    Some(crate::connector::version_lt(&got, &min))
 }
 
 #[tauri::command]
-pub fn adapter_status(app: tauri::AppHandle, program: String) -> AdapterStatus {
+pub async fn adapter_status(app: tauri::AppHandle, program: String) -> AdapterStatus {
     let managed = crate::connector::bridge_spec(&program)
         .and_then(|s| crate::connector::resolve_managed(&app, s));
-    compute_status_inner(&program, managed.as_ref(), runtime_ok(&app))
+    let mut status = compute_status_inner(&program, managed.as_ref(), runtime_ok(&app));
+
+    // P48：CLI 版本守卫。仅 claude-code 需要（其余 harness 无此环境变量，不白跑子进程）。
+    // 探测要拉起 CLI 进程（百毫秒级），挪到阻塞线程池——本命令是 async，直接跑会占住
+    // tokio worker（设置页逐项并发调用时尤为明显）。
+    if program == "claude-agent-acp" {
+        let windows = cfg!(windows);
+        let version = tauri::async_runtime::spawn_blocking(move || {
+            probe_cli_version("claude", windows)
+        })
+        .await
+        .ok()
+        .flatten();
+        status.context_window_unsupported = context_window_guard(&program, version.as_deref());
+        status.cli_version = version;
+    }
+    status
 }
 
 /// 四态判定核心（PATH 检索走 env_path 真机；桥/CLI 分支的可用性输入由调用方注入
@@ -366,6 +427,8 @@ pub fn compute_status_inner(
             bridge: None,
             cli: None,
             auth: probe_auth_by_program(program),
+            cli_version: None,
+            context_window_unsupported: None,
         };
     }
     // CLI 已在但桥不在 → bridge_status 分支（installable / absent）
@@ -399,6 +462,8 @@ fn cli_status(program: &str, runtime_ok: bool) -> AdapterStatus {
         bridge: None,
         cli,
         auth: probe_auth_by_program(program),
+        cli_version: None,
+        context_window_unsupported: None,
     }
 }
 
@@ -428,6 +493,8 @@ pub fn bridge_status(
             bridge: None,
             cli: None,
             auth: probe_auth_by_program(spec.cli_program),
+            cli_version: None,
+            context_window_unsupported: None,
         };
     }
     let bridge = BridgeInfo {
@@ -446,6 +513,8 @@ pub fn bridge_status(
         bridge: Some(bridge),
         cli: None,
         auth: probe_auth_by_program(spec.cli_program),
+        cli_version: None,
+        context_window_unsupported: None,
     }
 }
 
@@ -681,6 +750,34 @@ mod tests {
 
         // home 不存在（None 且无 HOME 环境）→ None 不 panic 由 dirs 兜底
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------- P48：上下文窗口版本守卫 ----------------
+
+    #[test]
+    fn context_window_guard_gates_around_min_version() {
+        let g = |v: &str| context_window_guard("claude-agent-acp", Some(v));
+        // 真机出现过的版本：2.0.76 二进制里根本没这个变量 → 必须提示
+        assert_eq!(g("2.0.76"), Some(true));
+        // 需 DISABLE_COMPACT 才认的门控形态 → 对用户同样不生效 → 必须提示
+        assert_eq!(g("2.1.100"), Some(true));
+        assert_eq!(g("2.1.191"), Some(true));
+        assert_eq!(g("2.1.192"), Some(true));
+        // 直接生效形态的起点及以后 → 不提示
+        assert_eq!(g("2.1.193"), Some(false));
+        assert_eq!(g("2.1.220"), Some(false));
+        assert_eq!(g("2.1.272"), Some(false));
+    }
+
+    #[test]
+    fn context_window_guard_is_silent_when_not_applicable() {
+        // 非 claude-code 的 harness 没有这个环境变量，一律不适用（UI 不渲染）
+        assert_eq!(context_window_guard("omp", Some("2.0.76")), None);
+        assert_eq!(context_window_guard("codex-acp", Some("0.117.0")), None);
+        // 版本取不到（CLI 未装 / 输出解析不出）→ None 而非 true。
+        // 这是关键的「不误报」：拿未知版本标红会让用户白折腾。
+        assert_eq!(context_window_guard("claude-agent-acp", None), None);
+        assert_eq!(context_window_guard("claude-agent-acp", Some("unknown")), None);
     }
 }
 

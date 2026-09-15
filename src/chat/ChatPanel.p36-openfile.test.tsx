@@ -24,7 +24,7 @@ const adapter: AdapterWithStatus = {
   args: [],
   cwd: ".",
   logo: "#7c3aed",
-  available: true, state: "ready" as const, resolvedPath: null, source: null, bridge: null, cli: null, auth: { state: "none", detail: "" },
+  available: true, state: "ready" as const, resolvedPath: null, source: null, bridge: null, cli: null, auth: { state: "none", detail: "" }, cliVersion: null, contextWindowUnsupported: null,
 };
 
 // 最小 ChatPanel 挂载：不开真会话（不发消息），只测事件监听行为

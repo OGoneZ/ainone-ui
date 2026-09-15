@@ -34,7 +34,7 @@ const adapter: AdapterWithStatus = {
   args: ["acp", "--model", "duo-king-6.6"],
   cwd: ".",
   logo: "#7c3aed",
-  available: true, state: true ? "ready" : "absent", resolvedPath: null, source: null, bridge: null, cli: null, auth: { state: "none", detail: "" },};
+  available: true, state: true ? "ready" : "absent", resolvedPath: null, source: null, bridge: null, cli: null, auth: { state: "none", detail: "" }, cliVersion: null, contextWindowUnsupported: null,};
 
 beforeEach(() => {
   vi.clearAllMocks();

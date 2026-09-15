@@ -52,7 +52,7 @@ const mockOpen = vi.mocked(openSession);
 
 const adapter: AdapterWithStatus = {
   id: "omp", name: "Oh My Pi", program: "omp", args: [], cwd: ".", logo: "#7c3aed",
-  available: true, state: "ready" as const, resolvedPath: null, source: null, bridge: null, cli: null, auth: { state: "none", detail: "" },
+  available: true, state: "ready" as const, resolvedPath: null, source: null, bridge: null, cli: null, auth: { state: "none", detail: "" }, cliVersion: null, contextWindowUnsupported: null,
 };
 
 /** 预置两条消息（虚拟列表有内容可渲染） */

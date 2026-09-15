@@ -51,6 +51,10 @@ interface EditableAdapter {
   cli: CliInstallInfo | null;
   /** P29：认证态 */
   auth: AuthInfo | null;
+  /** P48：harness 本体 CLI 版本号（取不到为 null） */
+  cliVersion?: string | null;
+  /** P48：CLI 版本过低致上下文窗口覆盖失效（null = 不适用/未知；true 才提示） */
+  contextWindowUnsupported?: boolean | null;
   /** 程序解析到的绝对路径（找到时展示「找到于 …」） */
   resolvedPath?: string | null;
   /** 握手探测结果（点击「测试连接」后写入） */
@@ -345,6 +349,8 @@ export function SettingsModal({ open, onClose, onSaved, theme, onThemeChange }: 
                   bridge: status.bridge,
                   cli: status.cli,
                   auth: status.auth,
+                  cliVersion: status.cliVersion,
+                  contextWindowUnsupported: status.contextWindowUnsupported,
                 }
               : x,
           ),
@@ -369,7 +375,7 @@ export function SettingsModal({ open, onClose, onSaved, theme, onThemeChange }: 
       setItems((prev) =>
         prev.map((x) =>
           x.id === id
-            ? { ...x, state: fresh.state, available: fresh.available, resolvedPath: fresh.resolvedPath, bridge: fresh.bridge, cli: fresh.cli, auth: fresh.auth }
+            ? { ...x, state: fresh.state, available: fresh.available, resolvedPath: fresh.resolvedPath, bridge: fresh.bridge, cli: fresh.cli, auth: fresh.auth, cliVersion: fresh.cliVersion, contextWindowUnsupported: fresh.contextWindowUnsupported }
             : x,
         ),
       );
@@ -420,7 +426,7 @@ export function SettingsModal({ open, onClose, onSaved, theme, onThemeChange }: 
         setItems((prev) =>
           prev.map((x) =>
             x.id === id
-              ? { ...x, installing: false, state: fresh.state, available: fresh.available, resolvedPath: fresh.resolvedPath, bridge: fresh.bridge }
+              ? { ...x, installing: false, state: fresh.state, available: fresh.available, resolvedPath: fresh.resolvedPath, bridge: fresh.bridge, cliVersion: fresh.cliVersion, contextWindowUnsupported: fresh.contextWindowUnsupported }
               : x,
           ),
         );
@@ -753,6 +759,21 @@ export function SettingsModal({ open, onClose, onSaved, theme, onThemeChange }: 
                     data-testid={`cfg-ctx-${a.id}`}
                   />
                 </label>
+              )}
+              {/* P48 版本守卫：CLAUDE_CODE_MAX_CONTEXT_TOKENS 需 claude-code ≥ 2.1.193
+                  才直接生效（更早的版本要么完全不读、要么需 DISABLE_COMPACT）。旧版下
+                  设置页照样回显 1000000，实际却按 200k 压缩——用户无从察觉，故显式标红。
+                  与后端 MIN_CLAUDE_CONTEXT_TOKENS_VERSION 同一阈值。 */}
+              {a.id === "claude-code" && a.contextWindowUnsupported && (
+                <p
+                  className="settings-hint"
+                  data-testid={`cfg-ver-${a.id}`}
+                  style={{ color: "var(--danger)", gridColumn: "1 / -1", margin: 0 }}
+                >
+                  {a.cliVersion ? `Claude Code ${a.cliVersion}` : "当前 Claude Code"} 不支持上下文窗口覆盖
+                  （需 ≥ 2.1.193），上面的配置不会生效，请升级 Claude Code（版本过低时该值被静默忽略，
+                  模型仍按 200k 压缩）
+                </p>
               )}
               {/* 模型选择：像右侧边栏一样——平时显示当前生效模型（回显），点击打开
                   ModelSwitchPanel 自动探测（表单 endpoint + key 直传），点选即写回。

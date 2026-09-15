@@ -40,7 +40,7 @@ afterEach(() => {
 const adapter: AdapterWithStatus = {
   id: "omp", name: "Oh My Pi", program: "omp", args: [], cwd: ".",
   logo: "#7c3aed", available: true, state: "ready",
-  bridge: null, cli: null, auth: { state: "none", detail: "" },
+  bridge: null, cli: null, auth: { state: "none", detail: "" }, cliVersion: null, contextWindowUnsupported: null,
   resolvedPath: null, source: null,
 };
 

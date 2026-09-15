@@ -62,6 +62,16 @@ pub const DEFAULT_CLAUDE_CONTEXT_TOKENS: u64 = 1_000_000;
 /// 不写，导致「设置页配的上下文对切换的模型不生效」）。
 pub const CLAUDE_MAX_CONTEXT_KEY: &str = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
 
+/// claude-code 开始**直接**认 CLAUDE_CODE_MAX_CONTEXT_TOKENS 的版本。
+///
+/// 更早的版本对该变量的态度（逐版本读原生二进制实测）：
+///   - 2.0.76：二进制里根本没有这个字符串，窗口硬编码 `[1m] ? 1e6 : 200000`
+///   - 2.1.100~2.1.191：有变量，但仅 `if (DISABLE_COMPACT && ...)` 才认
+///   - 2.1.193 起：`if (d !== void 0 && d > 0 && !model.startsWith("claude-")) return d`
+/// 边界由二分锁定（2.1.191 无此前缀判定、2.1.193 有）。低于此版本时设置页写入的
+/// 1000000 会被静默忽略，模型仍按 200k 压缩——用户无从察觉，故需显式提示。
+pub const MIN_CLAUDE_CONTEXT_TOKENS_VERSION: &str = "2.1.193";
+
 /// Claude Code env 范围上限（autoCompactWindow 接受 100k~1M，超出被客户端 cap 无意义）。
 const MAX_CLAUDE_CONTEXT_TOKENS: u64 = 1_000_000;
 
@@ -1189,6 +1199,17 @@ mod tests {
         let out = claude_merge_write(Some("{}"), "https://x.com", "", "m", Some(500_000)).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["env"][CLAUDE_MAX_CONTEXT_KEY], "500000");
+    }
+
+    #[test]
+    fn min_context_tokens_version_is_pinned() {
+        // 阈值是二分实测的结论，且前端提示文案里写着同一个版本号（SettingsModal）——
+        // 两处若静默漂移，会变成「提示说 2.1.193、实际按别的版本判」。此测锁死后端侧字面量。
+        assert_eq!(MIN_CLAUDE_CONTEXT_TOKENS_VERSION, "2.1.193");
+        // 常量必须可被解析为版本号，否则比较链会退化成「永远不等于」的静默失效
+        let nums = crate::connector::parse_version_numbers(MIN_CLAUDE_CONTEXT_TOKENS_VERSION)
+            .expect("阈值常量必须是可解析的版本号");
+        assert_eq!(nums, vec![2, 1, 193]);
     }
 
     #[test]

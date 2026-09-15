@@ -59,6 +59,11 @@ export interface AdapterWithStatus extends Adapter {
   cli: CliInstallInfo | null;
   /** P29：认证态 */
   auth: AuthInfo;
+  /** P48：harness 本体 CLI 版本号（取不到为 null）。目前仅 claude-code 会探。 */
+  cliVersion: string | null;
+  /** P48：CLI 版本过低导致上下文窗口覆盖不生效。
+   *  null = 不适用（非 claude-code）/ 版本未知；false = 版本够新。 */
+  contextWindowUnsupported: boolean | null;
 }
 
 /** 列出全部适配器（含每个 program 的三态判定） */
@@ -77,6 +82,8 @@ export async function refreshAdapterStatus(a: Adapter): Promise<AdapterWithStatu
     bridge: BridgeInfo | null;
     cli: CliInstallInfo | null;
     auth: AuthInfo;
+    cliVersion: string | null;
+    contextWindowUnsupported: boolean | null;
   }>("adapter_status", { program: a.program });
   return {
     ...a,
@@ -87,6 +94,8 @@ export async function refreshAdapterStatus(a: Adapter): Promise<AdapterWithStatu
     bridge: status.bridge,
     cli: status.cli,
     auth: status.auth,
+    cliVersion: status.cliVersion,
+    contextWindowUnsupported: status.contextWindowUnsupported,
   };
 }
 

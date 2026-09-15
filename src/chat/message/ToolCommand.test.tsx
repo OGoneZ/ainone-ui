@@ -22,7 +22,7 @@ const adapter: AdapterWithStatus = {
   args: [],
   cwd: ".",
   logo: "#d97706",
-  available: true, state: "ready" as const, resolvedPath: null, source: null, bridge: null, cli: null, auth: { state: "none", detail: "" },
+  available: true, state: "ready" as const, resolvedPath: null, source: null, bridge: null, cli: null, auth: { state: "none", detail: "" }, cliVersion: null, contextWindowUnsupported: null,
 };
 
 function renderMsg(blocks: BlockMsg[]) {

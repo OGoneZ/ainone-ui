@@ -165,7 +165,7 @@ const DEMO_ADAPTER: AdapterWithStatus = {
   state: "ready",
   resolvedPath: null,
   source: null,
-  bridge: null, cli: null, auth: { state: "none", detail: "" },
+  bridge: null, cli: null, auth: { state: "none", detail: "" }, cliVersion: null, contextWindowUnsupported: null,
 };
 
 const DEMO_COMMANDS: CommandWord[] = [

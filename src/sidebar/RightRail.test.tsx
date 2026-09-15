@@ -25,7 +25,7 @@ const mockList = vi.mocked(workspaceListDir);
 const adapter: AdapterWithStatus = {
   id: "omp", name: "Oh My Pi", program: "omp", args: [], cwd: ".", logo: null,
   available: true, state: "ready", resolvedPath: null, source: null, bridge: null, cli: null,
-  auth: { state: "none", detail: "" },
+  auth: { state: "none", detail: "" }, cliVersion: null, contextWindowUnsupported: null,
 };
 
 beforeEach(() => {

@@ -210,6 +210,88 @@ pub fn cli_spec(program: &str) -> Option<&'static CliSpec> {
     CLI_INSTALLERS.iter().find(|s| s.program == program)
 }
 
+/// 纯函数：从 `<cli> --version` 的输出里解析版本号。
+///
+/// 各家 CLI 的输出形态不一（`2.1.272 (Claude Code)` / `0.117.0` / 带前导日志行），
+/// 故取**首个** `数字.数字[.数字…]` 序列，不做整行匹配。解析不出返回 None——
+/// 调用方据此判「版本未知」，宁可沉默也不误报警告。
+pub fn parse_version_numbers(raw: &str) -> Option<Vec<u64>> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // 找到数字起点后，一路吃 数字/点，取其中最长的一段合法版本串
+        let start = i;
+        let mut j = i;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+            j += 1;
+        }
+        let seg = &raw[start..j];
+        // 必须是 `数字(.数字)+` 形态：单个裸数字（如日志里的 "2 秒"）不算版本
+        let parts: Vec<&str> = seg.split('.').collect();
+        if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
+            if let Some(nums) = parts
+                .iter()
+                .map(|p| p.parse::<u64>().ok())
+                .collect::<Option<Vec<u64>>>()
+            {
+                return Some(nums);
+            }
+        }
+        i = j.max(i + 1);
+    }
+    None
+}
+
+/// 纯函数：逐段比较版本号，`a < b` 为真。
+/// 缺位补 0（`[2,1]` 与 `[2,1,0]` 等价），故 `[2,1] < [2,1,193]` 成立。
+pub fn version_lt(a: &[u64], b: &[u64]) -> bool {
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    false
+}
+
+/// 纯函数：探针应当依次尝试的候选路径。
+///
+/// 为什么不能直接用 `find_program` 的命中结果跑 `--version`：
+/// Windows 上 `find_program("claude")` 的主候选是**裸名**在同目录的优先命中，而
+/// npm 装的裸名 `claude` 是给 MSYS/git-bash 的 **sh 脚本**——`CreateProcess` 会报
+/// 「不是有效的应用程序」（真机实测）。同目录的 `claude.cmd` 才是能被 `CreateProcess`
+/// 拉起的形态（实测 exit=0）。故 Windows 上按原路径 + 同目录同名后缀变体依次尝试。
+///
+/// 有意不改 `find_program` 自身的可执行性判定：那个返回值同时喂给桥 spawn 与
+/// `cli_available` 判定，改动面远超本守卫所需。
+pub fn probe_candidates(path: &Path, windows: bool) -> Vec<PathBuf> {
+    let mut out = vec![path.to_path_buf()];
+    if !windows {
+        return out;
+    }
+    // 已有后缀（用户显式填了 claude.exe）就不再补，避免 claude.exe.exe
+    let has_suffix = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            let e = e.to_ascii_lowercase();
+            matches!(e.as_str(), "exe" | "cmd" | "bat" | "com")
+        });
+    if has_suffix {
+        return out;
+    }
+    for ext in ["exe", "cmd", "bat", "com"] {
+        out.push(path.with_extension(ext));
+    }
+    out
+}
+
 /// 候选当前是否可用（Script 恒可用；Package 需对应 runtime 在）。
 /// 纯函数——runtime 可用性由调用方注入，便于单测。
 pub fn candidate_available(candidate: &CliCandidateKind, bun_in: bool, npm_in: bool) -> bool {
@@ -1350,5 +1432,79 @@ mod tests {
     fn install_candidates_empty_when_no_runtime() {
         let c = build_install_candidates(&[], &[], &["add"], &["install"]);
         assert!(c.is_empty());
+    }
+
+    // ---------------- P48：CLI 版本解析与探针候选 ----------------
+
+    #[test]
+    fn parse_version_numbers_from_real_output() {
+        // 真机实测输出形态（Windows npm 版 claude）
+        assert_eq!(
+            parse_version_numbers("2.1.272 (Claude Code)"),
+            Some(vec![2, 1, 272])
+        );
+        // 无后缀的裸版本号（codex/omp 一类）
+        assert_eq!(parse_version_numbers("0.117.0"), Some(vec![0, 117, 0]));
+        // 带前导日志/警告行：取第一个版本串，不要求整行匹配
+        assert_eq!(
+            parse_version_numbers("warning: something (v2.0.76)\n"),
+            Some(vec![2, 0, 76])
+        );
+        // 两段版本号也认
+        assert_eq!(parse_version_numbers("1.4"), Some(vec![1, 4]));
+    }
+
+    #[test]
+    fn parse_version_numbers_rejects_non_versions() {
+        // 关键：解析不出必须返回 None 而非瞎猜——调用方据此判「版本未知」，
+        // 否则会拿垃圾版本号去比阈值，凭空标红。
+        assert_eq!(parse_version_numbers(""), None);
+        assert_eq!(parse_version_numbers("no digits here"), None);
+        // 单个裸数字不算版本（如日志 "took 2 seconds"）
+        assert_eq!(parse_version_numbers("took 2 seconds"), None);
+        // 孤立的小数点/悬空点不得当成版本
+        assert_eq!(parse_version_numbers("1."), None);
+        assert_eq!(parse_version_numbers("."), None);
+    }
+
+    #[test]
+    fn version_lt_orders_numerically_not_lexically() {
+        let v = |s: &str| parse_version_numbers(s).unwrap();
+        // 字符串比较会把 "2.0.76" 排到 "2.1.193" 之后（'0'<'1' 但位数不同时更乱），
+        // 必须逐段数值比较
+        assert!(version_lt(&v("2.0.76"), &v("2.1.193")));
+        assert!(version_lt(&v("2.1.191"), &v("2.1.193")));
+        assert!(version_lt(&v("2.1.192"), &v("2.1.193")));
+        assert!(!version_lt(&v("2.1.193"), &v("2.1.193")), "相等不算小于");
+        assert!(version_lt(&v("2.1.193"), &v("2.1.272")));
+        assert!(!version_lt(&v("2.2.0"), &v("2.1.193")));
+        // 数值而非字典序：76 < 193（字典序会得出相反结论）
+        assert!(version_lt(&v("2.1.76"), &v("2.1.193")));
+        // 缺位补 0：[2,1] 等价 [2,1,0]，故小于 [2,1,193]
+        assert!(version_lt(&[2, 1], &[2, 1, 193]));
+        assert!(!version_lt(&[2, 1, 193], &[2, 1]));
+    }
+
+    #[test]
+    fn probe_candidates_posix_is_unchanged() {
+        // POSIX：裸名就是可执行文件本身，不得多试任何后缀
+        let c = probe_candidates(Path::new("/usr/local/bin/claude"), false);
+        assert_eq!(c, vec![PathBuf::from("/usr/local/bin/claude")]);
+    }
+
+    #[test]
+    fn probe_candidates_windows_falls_back_to_suffix_variants() {
+        // 真机实测：find_program 命中 D:\...\claude（MSYS 的 sh 脚本），
+        // CreateProcess 拒绝执行；必须回退到同目录的 claude.cmd
+        let c = probe_candidates(Path::new("D:\\Develop\\node\\claude"), true);
+        assert_eq!(c[0], PathBuf::from("D:\\Develop\\node\\claude"), "原路径仍排第一");
+        assert!(c.contains(&PathBuf::from("D:\\Develop\\node\\claude.cmd")));
+        assert!(c.contains(&PathBuf::from("D:\\Develop\\node\\claude.exe")));
+        // 已带后缀的路径不得再补（否则 claude.exe.exe）
+        let e = probe_candidates(Path::new("D:\\node\\claude.exe"), true);
+        assert_eq!(e, vec![PathBuf::from("D:\\node\\claude.exe")]);
+        // .cmd 同理
+        let m = probe_candidates(Path::new("D:\\node\\claude.cmd"), true);
+        assert_eq!(m, vec![PathBuf::from("D:\\node\\claude.cmd")]);
     }
 }

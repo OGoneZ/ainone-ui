@@ -674,6 +674,73 @@ describe("P39 上下文窗口 tokens 输入", () => {
   });
 });
 
+// —— P48 版本守卫 ——
+// 真机事故：Windows 上 claude 是 2.0.76，二进制里根本不读
+// CLAUDE_CODE_MAX_CONTEXT_TOKENS，设置页却照常回显 1000000，实际按 200k 压缩。
+// 这些用例锁住「探测结果如何转成用户看得见的红字」。
+describe("P48 上下文窗口版本守卫提示", () => {
+  const claudeCfgHandlers = {
+    adapters_list: () => CLAUDE_ADAPTER,
+    adapter_status: () => ({ available: true, state: "ready", resolvedPath: "/bin/claude-agent-acp", source: "Home", bridge: null, cli: null, auth: { state: "subscription", detail: "" } }),
+    permission_mode_read: () => null,
+    harness_config_read: () => ({ endpoint: "https://x", hasApiKey: true, model: "saver/glm-5.3-flash", sourceFile: "/home/x/.claude/settings.json", present: true, contextTokens: "1000000" }),
+  };
+
+  /** 让探测返回指定的版本守卫结果（覆盖 vi.mock 的默认实现） */
+  async function withStatus(cliVersion: string | null, unsupported: boolean | null) {
+    const { refreshAdapterStatus } = await import("@/ipc/adapters");
+    vi.mocked(refreshAdapterStatus).mockImplementation(async (a: any) => ({
+      ...a,
+      state: "ready" as const,
+      available: true,
+      resolvedPath: "/bin/claude-agent-acp",
+      source: "Home",
+      bridge: null,
+      cli: null,
+      auth: { state: "none", detail: "" },
+      cliVersion,
+      contextWindowUnsupported: unsupported,
+    }));
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+  afterEach(cleanup);
+
+  it("版本过低 → 输入框下方标红，点名当前版本与所需版本", async () => {
+    mockTauriIpc({ handlers: claudeCfgHandlers });
+    await withStatus("2.0.76", true);
+    render(<SettingsModal open={true} onClose={() => {}} onSaved={() => {}} theme="auto" onThemeChange={() => {}} />);
+    await userEvent.setup().click(await screen.findByTestId("cfg-toggle-claude-code"));
+    // 探测是异步落定的，必须 findBy（先命中「探测中」占位再被覆写）
+    const hint = await screen.findByTestId("cfg-ver-claude-code");
+    expect(hint).toHaveTextContent("2.0.76");
+    expect(hint).toHaveTextContent("2.1.193");
+    // 关键：配置项本身照常渲染（只提示、不阻断），用户仍看得见自己配的 1000000
+    expect(screen.getByTestId("cfg-ctx-claude-code")).toHaveValue("1000000");
+  });
+
+  it("版本够新 → 不出现提示", async () => {
+    mockTauriIpc({ handlers: claudeCfgHandlers });
+    await withStatus("2.1.272", false);
+    render(<SettingsModal open={true} onClose={() => {}} onSaved={() => {}} theme="auto" onThemeChange={() => {}} />);
+    await userEvent.setup().click(await screen.findByTestId("cfg-toggle-claude-code"));
+    await screen.findByTestId("cfg-ctx-claude-code");
+    expect(screen.queryByTestId("cfg-ver-claude-code")).not.toBeInTheDocument();
+  });
+
+  it("版本未知（null）→ 不误报", async () => {
+    // CLI 未装或 --version 解析不出时后端给 null，此时绝不能凭猜测标红
+    mockTauriIpc({ handlers: claudeCfgHandlers });
+    await withStatus(null, null);
+    render(<SettingsModal open={true} onClose={() => {}} onSaved={() => {}} theme="auto" onThemeChange={() => {}} />);
+    await userEvent.setup().click(await screen.findByTestId("cfg-toggle-claude-code"));
+    await screen.findByTestId("cfg-ctx-claude-code");
+    expect(screen.queryByTestId("cfg-ver-claude-code")).not.toBeInTheDocument();
+  });
+});
+
 // —— P30 开关层叠回归（实测缺陷防回归，勿删）——
 // app.css 的 `.adapter-row button` 等容器重置规则是 unlayered，恒胜 Tailwind
 // @layer utilities 的颜色类（data-[state]:bg-primary 等）。曾把开关轨道刷成
